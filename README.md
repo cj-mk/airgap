@@ -4,89 +4,107 @@
 
 **Live demo:** https://cj-mk.github.io/airgap. Open it on two devices: choose **Send** on one and **Receive** on the other. After the first visit it works offline.
 
-![Receiving: the spectrogram shows the sync chirp and the data tones hopping across four bands](docs/receive.png)
+![Receiving two messages: the sync chirp, then the data tones](docs/demo.gif)
 
-## What it does
-- **Send:** type a message and press Send. The phone plays a short burst of chirps and tones (~1–3 s).
-- **Receive:** the laptop listens through its microphone, finds the message, repairs any damage, and shows the text. A live spectrogram shows the sound arriving.
-- **Three modes:**
+## Features
+- **Four modes**, measured in the simulator (40-character message, all overheads included):
 
-| Mode | Speed | Use it when |
-|---|---|---|
-| **Fast** | ~18 characters/s | devices close together, normal room |
-| **Robust** | ~6 characters/s | echoey room, more distance |
-| **Quiet** | ~7 characters/s | you don't want to hear it (17.5–19.9 kHz; needs a decent speaker) |
+| Mode | How it encodes | Payload rate | Works down to (SNR) | Use it when |
+|---|---|---|---|---|
+| **Turbo** | phase of 32 tones at once (DQPSK-OFDM) | ~405 bit/s | +2 dB | close range, quiet room |
+| **Fast** | 4 tones at once, 16 pitches each (MFSK) | ~160 bit/s | −10 dB | everyday default |
+| **Robust** | 2 tones, longer symbols | ~45 bit/s | −13 dB | echoey rooms, distance |
+| **Quiet** | 2 tones at 17.6–19.8 kHz | ~59 bit/s | −13 dB | you don't want to hear it |
 
-- Handles any UTF-8 text (emoji, accents) up to 180 bytes, and **never shows a wrong message**: anything that can't be verified is reported as lost.
+- **Long messages:** split into chunks and reassembled in any order.
+- **Delivery confirmation:** the receiver chirps back a receipt listing the chunks that arrived, and the sender automatically re-sends only the missing ones.
+- **Compression:** a built-in Huffman code shrinks typical English by ~40%.
+- **Encryption:** an optional shared passphrase (AES-GCM with a PBKDF2-derived key). Anyone nearby can *hear* a message, but only someone with the passphrase can *read* it.
+- **Never shows a wrong message:** a CRC over every frame means anything that can't be verified is reported as lost.
+- **Range test:** sends 20 known messages and reports the success rate, signal quality and repairs. The results copy as a Markdown table.
+- **Pause / resume / stop** while sending, clickable links in received text, and a live spectrogram.
 
 ## How it works
 
 ```
- text → UTF-8 bytes → + CRC-16 → Reed–Solomon encode → 4-bit nibbles → multi-band FSK tones
- [ sync chirp ][ gap ][ header symbols ][ payload symbols ]                 ↓  sound
- mic → high-pass → chirp matched filter → Goertzel tone detectors → erasure-aware RS decode → CRC check → text
+ text → Huffman → (AES-GCM) → 64-byte chunks → [header | data + CRC] → Reed–Solomon → digits → tones/phases → 🔊
+ 🎙 → high-pass → chirp matched filter → tone/phase detectors → erasure-aware RS → CRC → reassemble → decrypt → text
+                                                                               ↳ receipt 🔊 (which chunks arrived)
 ```
 
-### 1. Finding the message: a chirp and a matched filter
-Every transmission starts with a linear chirp, a tone sweeping from $f_0$ to $f_1$ over $T$ seconds:
-$s(t) = \sin\!\big(2\pi (f_0 t + \tfrac{k}{2} t^2)\big)$ with $k = (f_1 - f_0)/T$. The receiver computes the **normalised cross-correlation** of the microphone signal $x$ with that template, using the FFT:
+### 1. Finding a message: chirp + matched filter
+Every frame starts with a linear chirp, $s(t) = \sin\!\big(2\pi(f_0 t + \tfrac{k}{2}t^2)\big)$. The receiver computes the **normalised cross-correlation** of the microphone signal with it, using the FFT:
+$$c[n] = \frac{\sum_k s[k]\,x[n+k]}{\lVert s\rVert\,\lVert x[n\,..\,n+L)\rVert} \in [-1,1]$$
+This doesn't depend on volume. A chirp's sharp autocorrelation pins down the start of the frame to well under a millisecond, and noise and speech essentially never cross the 0.25 threshold.
 
-$$c[n] = \frac{\sum_k s[k]\,x[n+k]}{\lVert s\rVert \,\lVert x[n\,..\,n+L)\rVert} \in [-1, 1]$$
+### 2a. Fast / Robust / Quiet: multi-band FSK with frequency hopping
+Each 50 ms symbol plays one tone in each of 4 bands. Each band has 16 possible pitches, so it carries 4 bits. Tones a multiple of $1/T$ apart are **orthogonal** over a tone of length $T$: $\int_0^T \sin(2\pi f_1 t)\sin(2\pi f_2 t)\,dt \approx 0$, so each detector ignores its neighbours. The **Goertzel algorithm** measures each candidate pitch in $O(N)$, and the loudest wins.
 
-This is volume-independent. A chirp's sharp autocorrelation pins down the start of the message to within a fraction of a millisecond, and random noise almost never correlates above the 0.25 threshold (tested: no false messages from noise or speech-like babble).
+Rooms keep a tone ringing for hundreds of milliseconds, so even and odd symbols use two **interleaved** pitch sets. The echo of one symbol is then orthogonal to every detector of the next. In the echo test below this is the difference between failing at a direct-to-reverb ratio of −2 dB and still delivering 92% there.
 
-### 2. Carrying bits: multi-band frequency-shift keying
-Each 50 ms **symbol** plays one tone in each of 4 frequency bands simultaneously. Each band has 16 possible pitches, so it carries 4 bits (a hex digit), and a symbol carries 16 bits.
-- **Orthogonal tones:** with a tone of length $T$, two frequencies a multiple of $1/T$ apart are orthogonal, $\int_0^T \sin(2\pi f_1 t)\sin(2\pi f_2 t)\,dt \approx 0$, so each detector ignores its neighbours. Tones sit $2/T$ apart (50 Hz for 40 ms tones).
-- **Detection:** the **Goertzel algorithm** measures the power at each of the 16 candidate frequencies in $O(N)$ (cheaper than a full FFT when you only need 16 bins), and the loudest wins. Confidence is $1 - E_{2\text{nd}}/E_{1\text{st}}$.
-- **Frequency hopping against echo:** in a room, each tone keeps ringing for hundreds of milliseconds. Even and odd symbols therefore use two *interleaved* tone sets, offset by one tone spacing ($2/T$, still orthogonal), so the echo of the previous symbol is orthogonal to every detector of the current one. In simulation this moved the failure point ~4 dB further into reverberation (chart below).
+### 2b. Turbo: differential QPSK on OFDM
+Turbo plays **32 tones at once**, spaced exactly $1/T$ apart ($T$ = 40 ms, 25 Hz spacing). The data is in how each tone's **phase** changes from one symbol to the next: $0, \tfrac{\pi}{2}, \pi, \tfrac{3\pi}{2}$, Gray-coded, 2 bits per tone. The receiver takes each tone's complex amplitude $X_k^{(s)}$ (a single-bin DFT) and reads the angle of $X_k^{(s)}\,\overline{X_k^{(s-1)}}$. Because it's *differential*, the receiver never needs the absolute phase, which the speaker, the air and the room all scramble. Each symbol is preceded by a 10 ms **cyclic prefix** (a copy of its own tail) that absorbs short echoes and timing error.
 
-### 3. Surviving damage: Reed–Solomon codes with erasures
-The payload is protected by a Reed–Solomon code over $\mathrm{GF}(2^8)$ (field polynomial $x^8+x^4+x^3+x^2+1$), with ~30% parity. A codeword is a polynomial divisible by $g(x) = \prod_{i=0}^{n_\text{sym}-1}(x - \alpha^i)$. Decoding computes syndromes, finds the error-locator polynomial with **Berlekamp–Massey**, finds its roots by **Chien search**, and finds error values with **Forney's algorithm**. All of it is implemented from scratch in `src/rs.js`.
+The catch, and the reason four modes exist: Turbo spreads its power across 32 tones and needs to resolve 90° phase steps, so it needs roughly **12 dB more signal** than Fast. That's the classic power-vs-bandwidth efficiency trade-off.
 
-It can repair any combination with $2\cdot\text{errors} + \text{erasures} \le n_\text{sym}$. An *erasure* is a byte whose position we already know is bad. The demodulator's confidence scores tell us which bytes are shaky, so on a failed decode the receiver marks the least-confident bytes as erasures and retries. That **doubles** the number of bytes it can fix. It never erases all the parity, because with no redundancy left anything would "decode".
+### 3. Error correction: Reed–Solomon with erasures
+Each frame is protected by a Reed–Solomon code over $\mathrm{GF}(2^8)$ with ~30% parity, implemented from scratch: syndromes, **Berlekamp–Massey**, **Chien search** and **Forney**. It repairs any damage with $2\cdot\text{errors} + \text{erasures} \le n_\text{sym}$. The demodulator knows which digits it was unsure about (a weak winning tone, or a phase near a decision boundary), so on a failed decode it marks the least-confident bytes as **erasures** and retries, which **doubles** what can be repaired. It never erases all the parity, and a result is accepted only if the CRC agrees.
 
-### 4. Never showing a wrong message
-A CRC-16 checksum is checked after every decode attempt. If error correction "repaired" the bytes into the wrong message, the checksum fails and the receiver keeps trying (or reports the message as lost). Across ~1,000 simulated transmissions, including deliberately hopeless ones, **zero wrong messages were accepted**.
+### 4. Compression and encryption
+- **Huffman coding** with a fixed English model, built into both ends, so short messages need no code table. Code lengths come from the classic merge-the-two-lightest construction. Canonical codes make them reproducible, and an end-of-message symbol marks where the bits stop. Compression is skipped when it wouldn't help (e.g. emoji).
+- **AES-GCM**, with a key from PBKDF2-SHA256 (100,000 rounds) and an 8-byte random salt per message, so every message has a fresh key. A 64-bit authentication tag rejects tampering and wrong passphrases. Overhead is 16 bytes, which matters at 160 bit/s.
 
-## Testing without a room full of phones
-`src/channel.js` simulates the acoustic path:
-- **Room echo:** a synthetic impulse response with set RT60 and direct-to-reverberant ratio, applied by FFT convolution
-- **Background noise:** white noise at a chosen SNR, plus speech-like babble
-- **Hardware:** treble loss from small speakers, and clipping
-- **Clocks:** sample-rate mismatch between devices (44.1 vs 48 kHz) and clock drift
+### 5. Receipts: selective-repeat ARQ
+Messages are split into 64-byte chunks, numbered in the header. The receiver replies with a bitmap of the chunks it holds, either when the last chunk arrives or when it *should* have arrived (it knows the chunk count from any header). The sender re-sends only the gaps, for up to 4 rounds. In a unit test with 25% of chunks lost and 15% of receipts lost, ≥95% of messages were delivered, in under 2.5 rounds on average.
 
-![Benchmark: success rate vs noise for each mode, and the effect of frequency hopping under echo](docs/benchmark.svg)
+## Benchmarks
 
-The browser pipeline itself (microphone → AudioWorklet → Web Worker → decoder) was tested end to end in headless Chrome with a fake microphone playing a simulated room recording. All three modes decoded correctly.
+![Success vs noise for each mode, the effect of frequency hopping on echo, and efficiency vs the Shannon limit](docs/benchmark.svg)
+
+`src/channel.js` simulates the path from speaker to microphone:
+- **Room:** a synthetic impulse response with set RT60 and direct-to-reverb ratio, applied by FFT convolution
+- **Noise:** white noise, plus speech-like babble
+- **Hardware and clocks:** treble loss, clipping, 44.1-vs-48 kHz sample rates and clock drift
+
+**Against the Shannon limit.** The capacity of a channel of bandwidth $B$ at signal-to-noise ratio SNR is $C = B\log_2(1+\text{SNR})$; no scheme can do better. At the SNR where each mode still delivers 90% of messages, AirGap reaches **3–9% of that limit**. The gap is the price of simplicity and robustness: hard-decision demodulation, a short sync chirp per frame, 30% parity on short blocks, and guard time against echo. Closing it is what modern systems do with soft-decision LDPC/turbo codes, channel estimation and adaptive modulation.
+
+The whole browser pipeline (microphone → AudioWorklet → Web Worker → decoder → reassembly → decryption → receipts) was tested end to end in headless Chrome, with a fake microphone playing simulated room recordings. That included a chunk deliberately cut out: the receipt reported it missing, the re-sent copy completed the message, and the right passphrase unlocked it.
+
+## Real-world results
+*Run **Range test** at a few distances and paste the copied table here.*
+
+| Setup | Mode | Received | Mean SNR (dB) | Bytes repaired / msg |
+|---|---|---|---|---|
+| | | | | |
 
 ## Honest limitations
-- The benchmark is a **simulation**. Real phones and laptops vary (speaker frequency response, microphone filtering). Quiet mode in particular depends on hardware that can play and hear 17.5–20 kHz.
-- 180 bytes per message, one message at a time, and only one direction per transmission.
-- Data-over-sound is not new (e.g. the open-source ggwave library, and Chirp). This is my own implementation, built to learn and demonstrate the signal processing and coding theory.
+- The benchmarks are **simulations**. Real speakers and microphones vary, especially for Quiet (17.6–19.8 kHz) and Turbo (sensitive to echo).
+- It's half-duplex and one conversation at a time. Receipts need both devices' microphones.
+- Data-over-sound isn't new (e.g. the open-source ggwave library, and Chirp). This is my own implementation, built to learn and demonstrate the signal processing, coding theory and networking.
 
 ## Project layout
 ```
-index.html, style.css     UI (no framework, no build step)
-src/app.js                send/receive UI, spectrogram, audio plumbing
-src/modem.js              framing, modulation, demodulation, streaming Receiver
-src/rs.js                 Reed–Solomon over GF(256): encode, Berlekamp–Massey, Chien, Forney, erasures
-src/dsp.js                FFT, Goertzel, chirp, normalised correlation, CRC-16, high-pass filter
-src/profiles.js           fast / robust / quiet parameters
-src/channel.js            simulated room (echo, noise, clock mismatch) for tests and benchmarks
-src/capture-worklet.js    AudioWorklet: raw microphone samples
-src/rx-worker.js          Web Worker: decoding off the main thread
-sw.js                     service worker for offline use
-bench/                    benchmark + chart
-tests/                    unit + simulated end-to-end tests (node --test)
+index.html, style.css      UI (no framework, no build step)
+src/app.js                 send/receive UI, pause/resume, receipts, range test, spectrogram
+src/modem.js               frames, FSK + DPSK-OFDM modulation/demodulation, streaming Receiver
+src/message.js             Huffman, AES-GCM, chunking, reassembly, receipts, delivery (ARQ)
+src/rs.js                  Reed–Solomon over GF(256), with erasures
+src/dsp.js                 FFT, Goertzel, chirp, normalised correlation, CRC-16, high-pass
+src/profiles.js            fast / turbo / robust / quiet
+src/channel.js             simulated room for tests and benchmarks
+src/capture-worklet.js     AudioWorklet (raw microphone samples)
+src/rx-worker.js           Web Worker (decoding off the main thread)
+sw.js                      service worker (offline)
+bench/                     benchmark + chart
+tests/                     unit and simulated end-to-end tests (node --test)
 ```
 
 ## Run it locally
 ```bash
 python3 -m http.server 8000     # http://localhost:8000 (the microphone needs localhost or HTTPS)
-npm test                        # Node 18+, no dependencies
-npm run bench                   # regenerate docs/benchmark.json and .svg (~7 min)
+npm test                        # Node 20+, no dependencies
+npm run bench                   # regenerate docs/benchmark.json and .svg (~10 min)
 ```
 
 ## Built with AI assistance
-I built this with Claude Code. I chose the design (chirp sync, multi-band FSK, Reed–Solomon with erasures, frequency hopping after the echo tests failed) and directed and tested the build.
+I built this with Claude Code. I directed the design (chirp sync, MFSK with frequency hopping, DQPSK-OFDM, Reed–Solomon with erasures, Huffman, AES-GCM, selective-repeat receipts), reviewed the results, and test it on my own phone and laptop.

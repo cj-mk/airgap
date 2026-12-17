@@ -1,6 +1,7 @@
 {
-  "trials": 16,
+  "trials": 12,
   "sampleRate": 48000,
+  "messageChars": 40,
   "noise": {
     "fast": [
       {
@@ -20,12 +21,12 @@
       },
       {
         "snrDb": -12.5,
-        "success": 0,
+        "success": 0.16666666666666666,
         "wrong": 0
       },
       {
         "snrDb": -10,
-        "success": 0.625,
+        "success": 1,
         "wrong": 0
       },
       {
@@ -45,6 +46,93 @@
       },
       {
         "snrDb": 0,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 2.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 7.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 10,
+        "success": 1,
+        "wrong": 0
+      }
+    ],
+    "turbo": [
+      {
+        "snrDb": -20,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -17.5,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -15,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -12.5,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -10,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -7.5,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -5,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -2.5,
+        "success": 0.08333333333333333,
+        "wrong": 0
+      },
+      {
+        "snrDb": 0,
+        "success": 0.6666666666666666,
+        "wrong": 0
+      },
+      {
+        "snrDb": 2.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 7.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 10,
         "success": 1,
         "wrong": 0
       }
@@ -62,7 +150,7 @@
       },
       {
         "snrDb": -15,
-        "success": 0,
+        "success": 0.16666666666666666,
         "wrong": 0
       },
       {
@@ -92,6 +180,26 @@
       },
       {
         "snrDb": 0,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 2.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 7.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 10,
         "success": 1,
         "wrong": 0
       }
@@ -109,7 +217,7 @@
       },
       {
         "snrDb": -15,
-        "success": 0.0625,
+        "success": 0.6666666666666666,
         "wrong": 0
       },
       {
@@ -139,6 +247,26 @@
       },
       {
         "snrDb": 0,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 2.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 7.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 10,
         "success": 1,
         "wrong": 0
       }
@@ -163,7 +291,7 @@
       },
       {
         "drrDb": 0,
-        "success": 0.6875,
+        "success": 0.6666666666666666,
         "wrong": 0
       },
       {
@@ -205,33 +333,61 @@
       },
       {
         "drrDb": -2,
-        "success": 0.9375,
+        "success": 0.9166666666666666,
         "wrong": 0
       },
       {
         "drrDb": -4,
-        "success": 0.625,
+        "success": 0.4166666666666667,
         "wrong": 0
       },
       {
         "drrDb": -6,
-        "success": 0.1875,
+        "success": 0.25,
         "wrong": 0
       }
     ]
   },
-  "speed": {
+  "efficiency": {
     "fast": {
-      "seconds40chars": 2.26,
-      "charsPerSecond": 17.69911504424779
+      "seconds40": 2.01,
+      "goodput": 159.2039800995025,
+      "bandwidth": 6700,
+      "thresholdSnrDb": -10.3,
+      "inbandSnrDb": -4.758635609892205,
+      "efficiency": 0.023761788074552613,
+      "shannonEfficiency": 0.4160831261582274,
+      "fractionOfShannon": 0.057108271354211364
+    },
+    "turbo": {
+      "seconds40": 0.79,
+      "goodput": 405.0632911392405,
+      "bandwidth": 800,
+      "thresholdSnrDb": 1.7500000000000002,
+      "inbandSnrDb": 16.521212547196626,
+      "efficiency": 0.5063291139240507,
+      "shannonEfficiency": 5.520015775051657,
+      "fractionOfShannon": 0.09172602661979028
     },
     "robust": {
-      "seconds40chars": 7.16,
-      "charsPerSecond": 5.58659217877095
+      "seconds40": 7.16,
+      "goodput": 44.6927374301676,
+      "bandwidth": 1750,
+      "thresholdSnrDb": -12.8,
+      "inbandSnrDb": -1.4282680697468848,
+      "efficiency": 0.02553870710295291,
+      "shannonEfficiency": 0.7821870652858193,
+      "fractionOfShannon": 0.032650382800207524
     },
     "quiet": {
-      "seconds40chars": 5.535,
-      "charsPerSecond": 7.226738934056007
+      "seconds40": 5.46,
+      "goodput": 58.608058608058606,
+      "bandwidth": 2233.3333333333335,
+      "thresholdSnrDb": -13.25,
+      "inbandSnrDb": -2.9374230626955793,
+      "efficiency": 0.026242414302115793,
+      "shannonEfficiency": 0.5930774493251135,
+      "fractionOfShannon": 0.04424787071566805
     }
   },
   "totalWrongDecodes": 0

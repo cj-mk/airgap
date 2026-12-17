@@ -1,20 +1,28 @@
-// AirGap UI: Send (play a message as sound) and Receive (listen, decode, show).
-import { modulate, frameSamples, MAX_BYTES } from "./modem.js";
-import { PROFILES, toneFreq } from "./profiles.js";
+// AirGap UI.
+//   Send:    text -> pack (compress, encrypt) -> chunks -> frames -> sound, with pause/resume/stop,
+//            optional delivery receipts (re-send what's missing), and a range test.
+//   Receive: microphone -> worker (find + decode frames) -> reassemble -> unpack -> inbox,
+//            sending receipts back, and tallying range tests.
+import { modulateFrame, frameSamples, FLAGS } from "./modem.js";
+import { PROFILES, maxFreq } from "./profiles.js";
+import { pack, unpack, chunk, Reassembler, ackPayload, parseAck, deliver, CHUNK_BYTES, testText, RANGE_COUNT } from "./message.js";
 import { encodeWav } from "./wav.js";
 
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 let ctx = null;
 
-/** One shared AudioContext, created inside a click (browsers require a user gesture). */
+/** One shared AudioContext, created/resumed inside a click (browsers require a user gesture). */
 async function audio() {
   ctx ??= new AudioContext();
   if (ctx.state === "suspended") await ctx.resume();
   return ctx;
 }
+const mode = () => document.querySelector('input[name="mode"]:checked').value;
+const randomId = () => 1 + Math.floor(Math.random() * 254);
 
-// ---------- tabs ----------
+// ============================ tabs ============================
 function selectTab(name) {
   for (const t of ["send", "receive"]) {
     $(`tab-${t}`).setAttribute("aria-selected", String(t === name));
@@ -23,150 +31,457 @@ function selectTab(name) {
 }
 $("tab-send").onclick = () => selectTab("send");
 $("tab-receive").onclick = () => selectTab("receive");
-// Phones usually send, laptops usually receive.
-if (!matchMedia("(pointer: coarse)").matches) selectTab("receive");
+if (!matchMedia("(pointer: coarse)").matches) selectTab("receive"); // phones send, laptops receive
 
-// ---------- send ----------
-const mode = () => document.querySelector('input[name="mode"]:checked').value;
+// ============================ microphone listener ============================
+// One shared listener: used by the Receive tab, and by the sender while waiting for a receipt.
+const listener = {
+  active: false, users: new Set(),
+  async start(user) {
+    this.users.add(user);
+    if (this.active) return;
+    const ac = await audio();
+    // Turn OFF voice processing: echo cancellation and noise suppression would delete our tones.
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
+    const src = ac.createMediaStreamSource(this.stream);
+    await ac.audioWorklet.addModule(new URL("./capture-worklet.js", import.meta.url));
+    this.node = new AudioWorkletNode(ac, "airgap-capture");
+    this.worker = new Worker(new URL("./rx-worker.js", import.meta.url), { type: "module" });
+    const profiles = Object.keys(PROFILES).filter(k => 2.1 * maxFreq(PROFILES[k]) < ac.sampleRate);
+    this.worker.postMessage({ type: "init", sampleRate: ac.sampleRate, profiles });
+    this.node.port.onmessage = ({ data }) => this.worker.postMessage({ type: "audio", samples: data }, [data.buffer]);
+    this.worker.onmessage = ({ data }) => (data.type === "frame" ? onFrame(data.frame) : onDetect(data));
+    const mute = ac.createGain();
+    mute.gain.value = 0;
+    src.connect(this.node).connect(mute).connect(ac.destination); // keeps the worklet running, silently
+    this.analyser = ac.createAnalyser();
+    this.analyser.fftSize = 2048;
+    this.analyser.smoothingTimeConstant = 0;
+    src.connect(this.analyser);
+    this.active = true;
+  },
+  stop(user) {
+    this.users.delete(user);
+    if (!this.active || this.users.size) return;
+    this.stream.getTracks().forEach(t => t.stop());
+    this.node.disconnect();
+    this.worker.terminate();
+    this.active = false;
+  },
+};
 
-function updateCount() {
-  const n = enc.encode($("message").value).length;
-  $("bytes").textContent = `${n} / ${MAX_BYTES} bytes`;
-  $("bytes").classList.toggle("over", n > MAX_BYTES);
-  $("btn-send").disabled = $("btn-wav").disabled = n === 0 || n > MAX_BYTES;
-  if (n > 0 && n <= MAX_BYTES) {
-    const secs = frameSamples(PROFILES[mode()], 48000, n) / 48000;
-    $("duration").textContent = `≈ ${secs.toFixed(1)} s of sound`;
-  } else $("duration").textContent = "";
+// ============================ playback with pause / resume / stop ============================
+class Transmission {
+  constructor() {
+    this.paused = false;
+    this.stopped = false;
+    this.source = null;
+    this.resumeWaiters = [];
+  }
+  /** Play a buffer; if paused part-way, wait and replay it from the start (a half-played frame is useless). */
+  async play(samples) {
+    const ac = await audio();
+    for (;;) {
+      if (this.stopped) throw new Error("stopped");
+      if (this.paused) await new Promise(r => this.resumeWaiters.push(r));
+      if (this.stopped) throw new Error("stopped");
+      const buf = ac.createBuffer(1, samples.length, ac.sampleRate);
+      buf.copyToChannel(samples, 0);
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      src.connect(ac.destination);
+      this.source = src;
+      const done = new Promise(r => (src.onended = r));
+      src.start();
+      await done;
+      this.source = null;
+      if (!this.paused && !this.stopped) return; // finished normally
+    }
+  }
+  pause() { this.paused = true; try { this.source?.stop(); } catch {} }
+  resume() { this.paused = false; this.resumeWaiters.splice(0).forEach(r => r()); }
+  stop() { this.stopped = true; this.resume(); try { this.source?.stop(); } catch {} }
 }
-$("message").oninput = updateCount;
-document.querySelectorAll('input[name="mode"]').forEach(r => (r.onchange = updateCount));
-updateCount();
+
+let tx = null;
+const ownMsgIds = new Set();
+function setSending(on) {
+  $("btn-send").hidden = on;
+  $("btn-range").disabled = on;
+  $("btn-pause").hidden = $("btn-stop").hidden = !on;
+  $("btn-pause").textContent = "Pause ❚❚";
+  $("send-progress").hidden = !on;
+}
+function sendStatus(text, cls = "") {
+  $("send-status").textContent = text;
+  $("send-status").className = `status ${cls}`;
+}
+$("btn-pause").onclick = () => {
+  if (!tx) return;
+  if (tx.paused) { tx.resume(); $("btn-pause").textContent = "Pause ❚❚"; sendStatus("Resumed: re-sending the interrupted chunk…", "busy"); }
+  else { tx.pause(); $("btn-pause").textContent = "Resume ▶"; sendStatus("Paused. Resume re-sends the interrupted chunk from its start.", "busy"); }
+};
+$("btn-stop").onclick = () => tx?.stop();
+
+// ============================ send ============================
+let packed = null; // cache of the last pack() for the size display
+
+async function updateSize() {
+  const text = $("message").value;
+  if (!text) { $("size").textContent = ""; $("duration").textContent = ""; $("btn-send").disabled = $("btn-wav").disabled = true; return; }
+  try {
+    const p = await pack(text, { passphrase: $("pass-send").value });
+    packed = { text, pass: $("pass-send").value, ...p };
+    const raw = enc.encode(text).length, parts = chunk(p.bytes);
+    const ms = parts.reduce((s, c) => s + frameSamples(PROFILES[mode()], 48000, c.length) / 48, 0) + 80 * parts.length;
+    const notes = [p.flags & FLAGS.COMPRESSED ? `compressed ${raw}→${p.bytes.length - (p.flags & FLAGS.ENCRYPTED ? 16 : 0)} bytes` : `${raw} bytes`, p.flags & FLAGS.ENCRYPTED ? "🔒 encrypted (+16)" : null, `${parts.length} chunk${parts.length > 1 ? "s" : ""}`];
+    $("size").textContent = notes.filter(Boolean).join(" · ");
+    $("duration").textContent = `≈ ${(ms / 1000).toFixed(1)} s of sound`;
+    $("btn-send").disabled = $("btn-wav").disabled = false;
+  } catch (e) {
+    $("size").textContent = e.message;
+    $("btn-send").disabled = $("btn-wav").disabled = true;
+  }
+}
+for (const id of ["message", "pass-send"]) $(id).oninput = updateSize;
+document.querySelectorAll('input[name="mode"]').forEach(r => (r.onchange = updateSize));
+updateSize();
 
 $("btn-send").onclick = async () => {
   const ac = await audio();
-  const samples = modulate($("message").value, mode(), ac.sampleRate, { volume: +$("volume").value });
-  const buf = ac.createBuffer(1, samples.length, ac.sampleRate);
-  buf.copyToChannel(samples, 0);
-  const src = ac.createBufferSource();
-  src.buffer = buf;
-  src.connect(ac.destination);
-  const bar = $("send-progress"), t0 = ac.currentTime, dur = buf.duration;
-  bar.hidden = false;
-  $("btn-send").disabled = true;
-  const tick = () => {
-    bar.value = Math.min(1, (ac.currentTime - t0) / dur);
-    if (bar.value < 1) requestAnimationFrame(tick);
+  const profile = mode(), confirm = $("confirm").checked, volume = +$("volume").value;
+  const { bytes, flags } = await pack($("message").value, { passphrase: $("pass-send").value });
+  const parts = chunk(bytes), msgId = randomId(), total = parts.length;
+  ownMsgIds.add(msgId);
+  const frame = i => modulateFrame(parts[i], profile, ac.sampleRate, { flags, msgId, seq: i, total }, { volume, lead: 0.08 });
+  tx = new Transmission();
+  setSending(true);
+  let sent = 0;
+  const transmit = async indices => {
+    for (const i of indices) {
+      sendStatus(`Sending chunk ${i + 1} of ${total}…`, "busy");
+      await tx.play(frame(i));
+      $("send-progress").value = ++sent / (total * (confirm ? 1.3 : 1));
+    }
   };
-  src.onended = () => { bar.hidden = true; updateCount(); };
-  src.start();
-  tick();
+  try {
+    if (!confirm) {
+      await transmit([...Array(total).keys()]);
+      sendStatus(`Sent ${total} chunk${total > 1 ? "s" : ""} (${profile} mode).`, "ok");
+    } else {
+      const ackMs = frameSamples(PROFILES[profile], 48000, 2 + Math.ceil(total / 8)) / 48 + 5000;
+      const res = await deliver(total, {
+        transmit,
+        waitForAck: ms => waitForAck(msgId, ms),
+        ackTimeoutMs: ackMs,
+        onProgress: ({ round, sending }) => round > 1 && sendStatus(`Receipt says ${sending.length} chunk${sending.length > 1 ? "s" : ""} missing: re-sending (round ${round})…`, "busy"),
+      });
+      sendStatus(res.delivered ? `Delivered ✓ (${res.rounds === 1 ? "first try" : `${res.rounds} rounds`})` : `Not confirmed: no receipt after ${res.rounds} rounds. Is the other device listening with receipts on?`, res.delivered ? "ok" : "bad");
+    }
+  } catch (e) {
+    sendStatus(e.message === "stopped" ? "Stopped." : `Error: ${e.message}`, "bad");
+  } finally {
+    setSending(false);
+    tx = null;
+  }
 };
 
-$("btn-wav").onclick = () => {
-  const sr = 48000;
-  const wav = encodeWav(modulate($("message").value, mode(), sr, { volume: +$("volume").value }), sr);
-  const url = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
+/** Listen for a receipt for msgId. Starts the microphone if it isn't already on. */
+const ackWaiters = new Map();
+async function waitForAck(msgId, timeoutMs) {
+  sendStatus("Waiting for receipt…", "busy");
+  try { await listener.start("sender"); } catch { sendStatus("Microphone unavailable, so receipts can't be heard.", "bad"); return null; }
+  try {
+    return await new Promise(resolve => {
+      const t = setTimeout(() => { ackWaiters.delete(msgId); resolve(null); }, timeoutMs);
+      ackWaiters.set(msgId, ack => { clearTimeout(t); ackWaiters.delete(msgId); resolve(ack); });
+    });
+  } finally {
+    listener.stop("sender");
+  }
+}
+
+$("btn-wav").onclick = async () => {
+  const sr = 48000, profile = mode();
+  const { bytes, flags } = await pack($("message").value, { passphrase: $("pass-send").value });
+  const parts = chunk(bytes), msgId = randomId();
+  const frames = parts.map((c, i) => modulateFrame(c, profile, sr, { flags, msgId, seq: i, total: parts.length }, { volume: +$("volume").value }));
+  const all = new Float32Array(frames.reduce((s, f) => s + f.length, 0));
+  let o = 0;
+  for (const f of frames) { all.set(f, o); o += f.length; }
+  const url = URL.createObjectURL(new Blob([encodeWav(all, sr)], { type: "audio/wav" }));
   Object.assign(document.createElement("a"), { href: url, download: "airgap-message.wav" }).click();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 };
 
-// ---------- receive ----------
-let listening = null;
+// ============================ range test (sender) ============================
+$("btn-range").onclick = async () => {
+  const ac = await audio();
+  const profile = mode(), run = randomId(), volume = +$("volume").value;
+  tx = new Transmission();
+  setSending(true);
+  try {
+    for (let i = 0; i < RANGE_COUNT; i++) {
+      sendStatus(`Range test (${profile}): message ${i + 1} of ${RANGE_COUNT}…`, "busy");
+      await tx.play(modulateFrame([...enc.encode(testText(run, i))], profile, ac.sampleRate, { flags: FLAGS.TEST, msgId: run, seq: i, total: RANGE_COUNT }, { volume, lead: 0.1 }));
+      $("send-progress").value = (i + 1) / RANGE_COUNT;
+      await sleep(250);
+    }
+    sendStatus(`Range test sent (${RANGE_COUNT} messages). Results are on the receiving device.`, "ok");
+  } catch (e) {
+    sendStatus(e.message === "stopped" ? "Range test stopped." : `Error: ${e.message}`, "bad");
+  } finally {
+    setSending(false);
+    tx = null;
+  }
+};
+
+// ============================ receive ============================
+let receiving = false;
+const RECEIPT_DELAY_MS = 1500; // give the sender's microphone time to switch on
+const receiptLog = [];
+const reasm = new Reassembler();
+const msgProfile = new Map(), ackTimers = new Map(), partialRows = new Map(), lockedRows = [];
 
 $("btn-listen").onclick = async () => {
-  if (listening) return stopListening();
   const status = $("rx-status");
+  if (receiving) {
+    receiving = false;
+    listener.stop("receive");
+    $("btn-listen").textContent = "Start listening 🎙";
+    status.textContent = "Not listening";
+    status.className = "status";
+    return;
+  }
   try {
-    const ac = await audio();
-    // Turn OFF the browser's voice processing: echo cancellation and noise suppression treat our
-    // tones as noise and remove them, and automatic gain control pumps the volume.
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
-    });
-    const src = ac.createMediaStreamSource(stream);
-    await ac.audioWorklet.addModule(new URL("./capture-worklet.js", import.meta.url));
-    const node = new AudioWorkletNode(ac, "airgap-capture");
-    const worker = new Worker(new URL("./rx-worker.js", import.meta.url), { type: "module" });
-    const profiles = Object.keys(PROFILES).filter(k => 2.1 * Math.max(PROFILES[k].chirp[1], toneFreq(PROFILES[k], PROFILES[k].bands - 1, 15, 1)) < ac.sampleRate);
-    worker.postMessage({ type: "init", sampleRate: ac.sampleRate, profiles });
-    node.port.onmessage = ({ data }) => worker.postMessage({ type: "audio", samples: data }, [data.buffer]);
-    worker.onmessage = ({ data }) => (data.type === "message" ? showMessage(data.message) : showDetect(data));
-    const silent = ac.createGain();
-    silent.gain.value = 0;
-    src.connect(node).connect(silent).connect(ac.destination); // keep the worklet running, without playing the mic
-    const analyser = ac.createAnalyser();
-    analyser.fftSize = 2048;
-    analyser.smoothingTimeConstant = 0;
-    src.connect(analyser);
-    listening = { stream, node, worker, analyser, src };
-    status.textContent = `Listening · ${(ac.sampleRate / 1000).toFixed(1)} kHz`;
-    status.className = "status live";
+    await listener.start("receive");
+    receiving = true;
+    idleStatus();
     $("btn-listen").textContent = "Stop listening";
     drawSpectrogram();
   } catch (e) {
     status.textContent = e.name === "NotAllowedError" ? "Microphone permission denied" : `Couldn't start: ${e.message}`;
-    status.className = "status";
   }
 };
 
-function stopListening() {
-  const l = listening;
-  listening = null;
-  l.stream.getTracks().forEach(t => t.stop());
-  l.node.disconnect();
-  l.worker.terminate();
-  $("btn-listen").textContent = "Start listening 🎙";
-  $("rx-status").textContent = "Not listening";
-  $("rx-status").className = "status";
-}
-
-function showDetect({ profile }) {
-  $("rx-status").textContent = `Incoming (${PROFILES[profile].label.split(" ")[0].toLowerCase()} mode)…`;
-  $("rx-status").className = "status busy";
-}
-
-function showMessage(m) {
+function idleStatus() {
   $("rx-status").textContent = `Listening · ${(ctx.sampleRate / 1000).toFixed(1)} kHz`;
   $("rx-status").className = "status live";
+}
+
+function onDetect({ profile, header, etaMs }) {
+  if (!receiving) return;
+  if (header && ownMsgIds.has(header.msgId)) return;
+  $("rx-status").textContent = header ? `Incoming (${profile}${header.total > 1 ? `, chunk ${header.seq + 1}/${header.total}` : ""})…` : `Incoming (${profile})…`;
+  $("rx-status").className = "status busy";
+  // Receipt timing: if this isn't the last chunk, plan a receipt for when the whole burst
+  // should be over (in case the last chunk gets lost), unless the last chunk arrives first.
+  if (header && !(header.flags & (FLAGS.ACK | FLAGS.TEST)) && etaMs != null) {
+    const rest = (header.total - 1 - header.seq) * (frameSamples(PROFILES[profile], 48000, CHUNK_BYTES) / 48 + 120);
+    scheduleReceipt(header.msgId, etaMs + rest + RECEIPT_DELAY_MS);
+  }
+}
+
+function onFrame(f) {
+  if (f.ok && f.header.flags & FLAGS.ACK) {
+    const ack = parseAck(f.data);
+    ackWaiters.get(ack.msgId)?.(ack);
+    return;
+  }
+  if (!receiving) return;
+  idleStatus();
+  if (f.ok && ownMsgIds.has(f.header.msgId)) return; // hearing ourselves
+  if (f.ok && f.header.flags & FLAGS.TEST) return rangeAdd(f);
+  if (!f.ok) {
+    if (!(f.header && $("receipts").checked)) addFailure(f); // with receipts on, the sender will re-send it
+    return;
+  }
+  const h = f.header;
+  msgProfile.set(h.msgId, f.profile);
+  const done = reasm.add(h, f.data);
+  if (h.total > 1 && !done) showPartial(h.msgId);
+  if (h.seq === h.total - 1 || done) scheduleReceipt(h.msgId, RECEIPT_DELAY_MS);
+  if (done) {
+    partialRows.get(h.msgId)?.remove();
+    partialRows.delete(h.msgId);
+    showMessage(done, f);
+  }
+}
+
+function scheduleReceipt(msgId, delayMs) {
+  if (!$("receipts").checked) return;
+  clearTimeout(ackTimers.get(msgId));
+  ackTimers.set(msgId, setTimeout(() => sendReceipt(msgId), delayMs));
+}
+
+async function sendReceipt(msgId) {
+  const st = reasm.status(msgId), profile = msgProfile.get(msgId);
+  if (!st || !profile) return;
+  receiptLog.push({ msgId, have: st.have.slice() });
+  const ac = await audio();
+  const t = new Transmission();
+  await t.play(modulateFrame(ackPayload(msgId, st.total, st.have), profile, ac.sampleRate, { flags: FLAGS.ACK, msgId, seq: 0, total: 1 }, { volume: 0.9, lead: 0.05 })).catch(() => {});
+}
+
+// ---------- inbox ----------
+function inboxRow(cls) {
   const box = $("inbox");
   box.querySelector(".empty")?.remove();
   const li = document.createElement("li");
-  li.className = m.ok ? "ok" : "fail";
-  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  if (m.ok) {
-    li.innerHTML = `<div class="text"></div><div class="meta"><span>${time}</span><span>${m.profile}</span><span>${m.bytes} bytes</span><span>SNR ${m.snrDb.toFixed(0)} dB</span><span>${m.corrected} byte${m.corrected === 1 ? "" : "s"} repaired</span><button>Copy</button></div>`;
-    li.querySelector(".text").textContent = m.text; // textContent: never interpret received text as HTML
-    li.querySelector("button").onclick = () => navigator.clipboard?.writeText(m.text);
-  } else {
-    const tip = m.reason === "header" ? "heard a sync chirp but couldn't read the header" : "too noisy to repair";
-    li.innerHTML = `<div class="text">Message lost: ${tip}.</div><div class="meta"><span>${time}</span><span>${m.profile}</span><span>Try moving closer, turning the volume up, or Robust mode.</span></div>`;
-  }
+  li.className = cls;
   box.prepend(li);
+  return li;
+}
+const now = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+/** Put text into an element, turning http(s) links into clickable links (never as raw HTML). */
+export function linkify(el, text) {
+  const re = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    el.append(text.slice(last, m.index));
+    const a = document.createElement("a");
+    a.href = m[0];
+    a.textContent = m[0];
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    el.append(a);
+    last = m.index + m[0].length;
+  }
+  el.append(text.slice(last));
 }
 
-// Scrolling spectrogram ("waterfall"): time runs downwards, frequency left to right.
+function showPartial(msgId) {
+  const st = reasm.status(msgId);
+  let li = partialRows.get(msgId);
+  if (!li) { li = inboxRow("partial"); partialRows.set(msgId, li); }
+  li.textContent = `Receiving a ${st.total}-chunk message… ${st.have.filter(Boolean).length}/${st.total}`;
+}
+
+async function showMessage(done, f) {
+  const res = await unpack(done.bytes, done.flags, $("pass-recv").value);
+  const li = inboxRow(res.locked ? "locked" : "ok");
+  if (res.locked) {
+    li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span><span class="badge">🔒 encrypted</span></div>`;
+    li.querySelector(".text").textContent = res.wrongPassphrase ? "🔒 Encrypted message: wrong passphrase." : "🔒 Encrypted message: enter the passphrase above to read it.";
+    lockedRows.push({ li, done, f });
+    return;
+  }
+  renderMessage(li, res, done, f);
+}
+
+function renderMessage(li, res, done, f) {
+  li.className = "ok";
+  li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span>${done.total > 1 ? `<span>${done.total} chunks</span>` : ""}${res.compressed ? '<span class="badge">compressed</span>' : ""}${res.encrypted ? '<span class="badge">🔒 decrypted</span>' : ""}<span>SNR ${f.snrDb.toFixed(0)} dB</span><span>${f.corrected} byte${f.corrected === 1 ? "" : "s"} repaired</span><button>Copy</button></div>`;
+  linkify(li.querySelector(".text"), res.text);
+  li.querySelector("button").onclick = () => navigator.clipboard?.writeText(res.text);
+}
+
+$("pass-recv").oninput = async () => {
+  for (const row of lockedRows.slice()) {
+    const res = await unpack(row.done.bytes, row.done.flags, $("pass-recv").value);
+    if (!res.locked) {
+      renderMessage(row.li, res, row.done, row.f);
+      lockedRows.splice(lockedRows.indexOf(row), 1);
+    }
+  }
+};
+
+function addFailure(f) {
+  const li = inboxRow("fail");
+  const tip = f.reason === "header" ? "heard a sync chirp but couldn't read the header" : "too noisy to repair";
+  li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span><span>Try moving closer, turning the volume up, Robust mode, or turning on delivery confirmation.</span></div>`;
+  li.querySelector(".text").textContent = `Message lost: ${tip}.`;
+}
+
+// ---------- range test (receiver) ----------
+const runs = new Map();
+let currentRun = null;
+
+function rangeAdd(f) {
+  const { msgId: run, seq } = f.header;
+  if (!runs.has(run)) runs.set(run, { run, profile: f.profile, got: new Map(), wrong: 0, label: $("range-label").value || "—", started: Date.now() });
+  const r = runs.get(run);
+  if (currentRun && currentRun !== r) archiveRun(currentRun);
+  currentRun = r;
+  const text = new TextDecoder().decode(new Uint8Array(f.data));
+  if (text === testText(run, seq)) r.got.set(seq, { snr: f.snrDb, corrected: f.corrected });
+  else r.wrong++;
+  renderRange();
+}
+
+function rangeSummary(r) {
+  const vals = [...r.got.values()];
+  const mean = a => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : NaN);
+  const missing = [...Array(RANGE_COUNT).keys()].filter(i => !r.got.has(i));
+  return {
+    received: vals.length, missing, wrong: r.wrong,
+    snr: mean(vals.map(v => v.snr)), corrected: mean(vals.map(v => v.corrected)),
+  };
+}
+
+function renderRange() {
+  $("range-panel").hidden = false;
+  const r = currentRun, s = rangeSummary(r);
+  r.label = $("range-label").value || r.label;
+  const items = [
+    ["Mode", r.profile],
+    ["Received", `${s.received} / ${RANGE_COUNT}`],
+    ["Success rate", `${Math.round((100 * s.received) / RANGE_COUNT)}%`],
+    ["Wrong (shown)", s.wrong],
+    ["Mean SNR", isNaN(s.snr) ? "—" : `${s.snr.toFixed(1)} dB`],
+    ["Bytes repaired / msg", isNaN(s.corrected) ? "—" : s.corrected.toFixed(1)],
+  ];
+  $("range-stats").innerHTML = items.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");
+}
+
+function archiveRun(r) {
+  const s = rangeSummary(r);
+  const tb = $("range-history").querySelector("tbody");
+  const tr = document.createElement("tr");
+  for (const v of [r.label, r.profile, `${s.received}/${RANGE_COUNT}`, isNaN(s.snr) ? "—" : `${s.snr.toFixed(1)} dB`, isNaN(s.corrected) ? "—" : s.corrected.toFixed(1)]) {
+    const td = document.createElement("td");
+    td.textContent = v;
+    tr.append(td);
+  }
+  tb.prepend(tr);
+  $("range-history").hidden = false;
+}
+
+$("range-label").oninput = () => currentRun && renderRange();
+$("btn-range-copy").onclick = () => {
+  const rows = [...runs.values()].map(r => {
+    const s = rangeSummary(r);
+    return `| ${r.label} | ${r.profile} | ${s.received}/${RANGE_COUNT} | ${isNaN(s.snr) ? "—" : s.snr.toFixed(1)} | ${isNaN(s.corrected) ? "—" : s.corrected.toFixed(1)} |`;
+  });
+  const md = ["| Setup | Mode | Received | Mean SNR (dB) | Bytes repaired / msg |", "|---|---|---|---|---|", ...rows].join("\n");
+  navigator.clipboard?.writeText(md);
+  $("range-copied").textContent = "Copied as a Markdown table";
+};
+
+// ============================ spectrogram ============================
 function drawSpectrogram() {
-  const c = $("spectrogram"), g = c.getContext("2d", { willReadFrequently: false });
+  const c = $("spectrogram"), g = c.getContext("2d");
   const dpr = devicePixelRatio || 1;
   c.width = c.clientWidth * dpr;
   c.height = c.clientHeight * dpr;
-  const { analyser } = listening;
-  const bins = new Uint8Array(analyser.frequencyBinCount), wave = new Float32Array(analyser.fftSize);
+  const an = listener.analyser;
+  const bins = new Uint8Array(an.frequencyBinCount), wave = new Float32Array(an.fftSize);
   const nyq = ctx.sampleRate / 2, maxF = Math.min(20000, nyq);
   $("scope-max").textContent = `${(maxF / 1000).toFixed(0)} kHz`;
   const row = g.createImageData(c.width, 1);
   const frame = () => {
-    if (!listening) return;
-    analyser.getByteFrequencyData(bins);
-    analyser.getFloatTimeDomainData(wave);
+    if (!receiving) return;
+    listener.analyser.getByteFrequencyData(bins);
+    listener.analyser.getFloatTimeDomainData(wave);
     g.drawImage(c, 0, 1); // scroll down one pixel
     for (let x = 0; x < c.width; x++) {
-      const v = bins[Math.min(bins.length - 1, Math.floor(((x / c.width) * maxF) / nyq * bins.length))] / 255;
+      const raw = bins[Math.min(bins.length - 1, Math.floor((((x / c.width) * maxF) / nyq) * bins.length))] / 255;
+      const v = Math.max(0, (raw - 0.4) / 0.6); // noise floor: quiet background stays dark, signals stand out
       const i = 4 * x;
-      row.data[i] = 30 + 225 * Math.max(0, v - 0.55) * 2.2;
-      row.data[i + 1] = 15 + 220 * v ** 1.6;
-      row.data[i + 2] = 40 + 120 * v;
+      row.data[i] = 5 + 250 * Math.max(0, v - 0.5) * 2;
+      row.data[i + 1] = 8 + 230 * v ** 1.3;
+      row.data[i + 2] = 11 + 140 * v;
       row.data[i + 3] = 255;
     }
     g.putImageData(row, 0, 0);
@@ -178,9 +493,9 @@ function drawSpectrogram() {
   frame();
 }
 
-// ---------- offline support ----------
+// ============================ offline ============================
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
 
-window.__airgap = { modulate, showMessage };
+window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, linkify };

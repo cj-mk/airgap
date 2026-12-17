@@ -1,5 +1,5 @@
 // Web Worker: runs the receiver (chirp search, demodulation, error correction) off the main
-// thread so the spectrogram stays smooth.
+// thread so the page stays smooth. Reports decoded frames and "incoming" detections.
 import { Receiver } from "./modem.js";
 
 let rx = null;
@@ -7,8 +7,8 @@ onmessage = ({ data }) => {
   if (data.type === "init") {
     rx = new Receiver(data.sampleRate, {
       profiles: data.profiles,
-      onMessage: m => postMessage({ type: "message", message: { ok: m.ok, text: m.text, reason: m.reason, profile: m.profile, snrDb: m.snrDb, corrected: m.corrected, erasures: m.erasures, bytes: m.bytes } }),
-      onDetect: d => postMessage({ type: "detect", ...d }),
+      onFrame: f => postMessage({ type: "frame", frame: { ok: f.ok, data: f.data, header: f.header, reason: f.reason, profile: f.profile, snrDb: f.snrDb, corrected: f.corrected, erasures: f.erasures } }),
+      onDetect: d => postMessage({ type: "detect", profile: d.profile, header: d.header, etaMs: d.expectedEnd ? ((d.expectedEnd - rx.end) / data.sampleRate) * 1000 : null }),
     });
   } else if (data.type === "audio" && rx) {
     rx.push(data.samples);
