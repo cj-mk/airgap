@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AirGap — send text through sound</title>
+  <meta name="description" content="Send a message from your phone to your laptop using only sound: no Wi-Fi, no Bluetooth, no pairing." />
+  <meta name="theme-color" content="#0b0f14" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E〰️%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 64 24" aria-hidden="true"><path d="M2 12 Q 8 2 14 12 T 26 12 T 38 12 T 50 12 T 62 12" /></svg>
+      <h1>AirGap</h1>
+    </div>
+    <p class="tagline">Send text from one device to another using only sound. No Wi-Fi, no Bluetooth, no pairing.</p>
+    <nav class="tabs" role="tablist">
+      <button role="tab" id="tab-send" aria-selected="true" aria-controls="send">Send</button>
+      <button role="tab" id="tab-receive" aria-selected="false" aria-controls="receive">Receive</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- SEND -->
+    <section id="send" role="tabpanel" aria-labelledby="tab-send">
+      <label for="message" class="label">Message</label>
+      <textarea id="message" rows="4" maxlength="400" placeholder="Type a message…">Hello from my phone! This travelled through the air as sound.</textarea>
+      <div class="row between"><span id="bytes" class="hint">0 / 180 bytes</span><span id="duration" class="hint"></span></div>
+
+      <div class="label">Mode</div>
+      <div class="modes" role="radiogroup" aria-label="Mode">
+        <label class="mode"><input type="radio" name="mode" value="fast" checked /><span><strong>Fast</strong><small>~18 characters/s · audible chirps</small></span></label>
+        <label class="mode"><input type="radio" name="mode" value="robust" /><span><strong>Robust</strong><small>slower · survives echoey rooms and distance</small></span></label>
+        <label class="mode"><input type="radio" name="mode" value="quiet" /><span><strong>Quiet</strong><small>near-ultrasonic, barely audible · needs a good speaker</small></span></label>
+      </div>
+
+      <label class="label" for="volume">Volume</label>
+      <input type="range" id="volume" min="0.1" max="1" step="0.05" value="0.9" />
+
+      <div class="row">
+        <button id="btn-send" class="primary">Send ▶</button>
+        <button id="btn-wav">Download as sound file</button>
+      </div>
+      <progress id="send-progress" value="0" max="1" hidden></progress>
+      <p class="hint">On iPhone, turn <strong>silent mode off</strong> (web audio is muted in silent mode) and turn the volume up.</p>
+    </section>
+
+    <!-- RECEIVE -->
+    <section id="receive" role="tabpanel" aria-labelledby="tab-receive" hidden>
+      <div class="row">
+        <button id="btn-listen" class="primary">Start listening 🎙</button>
+        <span id="rx-status" class="status" role="status" aria-live="polite">Not listening</span>
+      </div>
+      <div class="scope">
+        <canvas id="spectrogram" aria-label="Live spectrogram of the microphone input"></canvas>
+        <div class="scope-legend"><span>0 kHz</span><span>frequency →</span><span id="scope-max">20 kHz</span></div>
+        <div id="level" class="level"><div></div></div>
+      </div>
+      <h2 class="label">Received</h2>
+      <ol id="inbox" class="inbox" aria-live="polite"><li class="empty">Nothing yet. Open this page on another device, choose Send, and hold it near this one.</li></ol>
+    </section>
+  </main>
+
+  <details class="how">
+    <summary>How does it work?</summary>
+    <ol>
+      <li><strong>Sync chirp.</strong> Every message starts with a rising sweep. The receiver slides a copy of it along the microphone signal and looks for a match (correlation). That finds the message start to within a fraction of a millisecond, even in noise.</li>
+      <li><strong>Tones carry the data.</strong> Each 50 ms "symbol" plays several tones at once, one per frequency band. Each tone is one of 16 pitches, so it carries 4 bits. Alternate symbols use different pitch sets (frequency hopping), so echoes of one symbol don't confuse the next.</li>
+      <li><strong>Error correction.</strong> About 30% extra Reed–Solomon data, the same maths as QR codes, lets the receiver repair damaged bytes. Uncertain tones are flagged as "erasures", which doubles how much it can repair. A checksum guarantees it never shows you a wrong message.</li>
+    </ol>
+    <p><a href="https://github.com/cj-mk/airgap">Source code, maths and benchmarks on GitHub</a> · built with Claude Code</p>
+  </details>
+
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "name": "airgap",
+  "version": "1.0.0",
+  "description": "Send text from a phone to a laptop through sound alone: chirp sync, multi-band FSK and Reed-Solomon error correction, in the browser.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test",
+    "bench": "node bench/benchmark.mjs && node bench/chart.mjs",
+    "serve": "python3 -m http.server 8000"
+  },
+  "license": "MIT"
+}

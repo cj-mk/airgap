@@ -1,0 +1,238 @@
+{
+  "trials": 16,
+  "sampleRate": 48000,
+  "noise": {
+    "fast": [
+      {
+        "snrDb": -20,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -17.5,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -15,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -12.5,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -10,
+        "success": 0.625,
+        "wrong": 0
+      },
+      {
+        "snrDb": -7.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -2.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 0,
+        "success": 1,
+        "wrong": 0
+      }
+    ],
+    "robust": [
+      {
+        "snrDb": -20,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -17.5,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -15,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -12.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -10,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -7.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -2.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 0,
+        "success": 1,
+        "wrong": 0
+      }
+    ],
+    "quiet": [
+      {
+        "snrDb": -20,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -17.5,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "snrDb": -15,
+        "success": 0.0625,
+        "wrong": 0
+      },
+      {
+        "snrDb": -12.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -10,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -7.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": -2.5,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "snrDb": 0,
+        "success": 1,
+        "wrong": 0
+      }
+    ]
+  },
+  "echo": {
+    "1": [
+      {
+        "drrDb": 8,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "drrDb": 4,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "drrDb": 2,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "drrDb": 0,
+        "success": 0.6875,
+        "wrong": 0
+      },
+      {
+        "drrDb": -2,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "drrDb": -4,
+        "success": 0,
+        "wrong": 0
+      },
+      {
+        "drrDb": -6,
+        "success": 0,
+        "wrong": 0
+      }
+    ],
+    "2": [
+      {
+        "drrDb": 8,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "drrDb": 4,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "drrDb": 2,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "drrDb": 0,
+        "success": 1,
+        "wrong": 0
+      },
+      {
+        "drrDb": -2,
+        "success": 0.9375,
+        "wrong": 0
+      },
+      {
+        "drrDb": -4,
+        "success": 0.625,
+        "wrong": 0
+      },
+      {
+        "drrDb": -6,
+        "success": 0.1875,
+        "wrong": 0
+      }
+    ]
+  },
+  "speed": {
+    "fast": {
+      "seconds40chars": 2.26,
+      "charsPerSecond": 17.69911504424779
+    },
+    "robust": {
+      "seconds40chars": 7.16,
+      "charsPerSecond": 5.58659217877095
+    },
+    "quiet": {
+      "seconds40chars": 5.535,
+      "charsPerSecond": 7.226738934056007
+    }
+  },
+  "totalWrongDecodes": 0
+}
