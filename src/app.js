@@ -8,7 +8,7 @@ import { PROFILES, maxFreq } from "./profiles.js";
 import { pack, unpack, chunk, Reassembler, ackPayload, parseAck, deliver, CHUNK_BYTES, chunkSize, testText, RANGE_COUNT, newKeyPair, pairKey, passphraseStrength } from "./message.js";
 import { encodeWav } from "./wav.js";
 
-export const VERSION = "2.8";
+export const VERSION = "2.9";
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -281,12 +281,14 @@ async function updateSize() {
 }
 for (const id of ["message", "pass-send"]) $(id).oninput = updateSize;
 $("use-pair").onchange = updateSize;
+let relabelPhotoQualities = () => {}; // set once the photo section below has loaded
 function syncModeUI() {
   const isAuto = $("auto").checked;
   $("mode-slider").disabled = isAuto;
   if (isAuto) $("mode-slider").value = ORDER.indexOf(auto.current);
   const m = isAuto ? auto.current : ORDER[+$("mode-slider").value];
   $("mode-desc").textContent = isAuto ? `Auto is using ${MODE_DESC[m].split(":")[0]} right now (${MODE_DESC[m].split(": ")[1].replace(/\.$/, "").toLowerCase()}).` : MODE_DESC[m];
+  relabelPhotoQualities();
   updateSize();
 }
 $("auto").onchange = syncModeUI;
@@ -294,42 +296,79 @@ $("mode-slider").oninput = syncModeUI;
 syncModeUI();
 
 // ---------- photos ----------
-// Sound carries ~100–2000 bits/s, so a photo becomes a small JPEG thumbnail: shrink and lower the
-// quality until it fits in ~2.4 KB (≈10 s in Ultra, ≈1 min in Fast).
-async function makeThumbnail(file, budget = 2400) {
+// Sound carries ~100–2000 bits/s, so a photo is re-encoded to fit a byte budget the user picks.
+// WebP looks clearly better than JPEG at these tiny sizes; browsers that can't encode it
+// (older Safari) fall back to JPEG. Receivers tell the two apart from the first bytes.
+const PHOTO_QUALITY = {
+  small:    { budget: 1200,  maxSide: 128 },
+  standard: { budget: 2400,  maxSide: 192 },
+  high:     { budget: 6000,  maxSide: 320 },
+  best:     { budget: 12000, maxSide: 480 },
+};
+let photoFile = null;
+const imageType = b => (b[0] === 0x52 && b[8] === 0x57 && b[9] === 0x45 ? "image/webp" : "image/jpeg");
+async function encodeAt(c, type, q) {
+  const blob = await new Promise(r => c.toBlob(r, type, q));
+  return blob && blob.type === type ? blob : null;
+}
+async function makeThumbnail(file, { budget, maxSide }) {
   const bmp = await createImageBitmap(file);
   const c = document.createElement("canvas");
-  for (const side of [192, 160, 128, 96, 72]) {
-    const k = side / Math.max(bmp.width, bmp.height);
-    c.width = Math.max(1, Math.round(bmp.width * Math.min(1, k)));
-    c.height = Math.max(1, Math.round(bmp.height * Math.min(1, k)));
-    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
-    for (const q of [0.7, 0.55, 0.4, 0.3]) {
-      const blob = await new Promise(r => c.toBlob(r, "image/jpeg", q));
-      if (blob.size <= budget) return { bytes: [...new Uint8Array(await blob.arrayBuffer())], w: c.width, h: c.height, q };
+  const probe = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+  const types = (await encodeAt(probe, "image/webp", 0.5)) ? ["image/webp", "image/jpeg"] : ["image/jpeg"];
+  let best = null;
+  // Largest picture first; at each size try decreasing quality. Prefer a bigger image at moderate
+  // quality over a tiny one at high quality, but don't go below q=0.35 (blocky) unless we must.
+  for (let side = maxSide; side >= 48 && !best; side = Math.round(side * 0.85)) {
+    const k = Math.min(1, side / Math.max(bmp.width, bmp.height));
+    c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+    const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.drawImage(bmp, 0, 0, c.width, c.height);
+    for (const q of [0.85, 0.75, 0.65, 0.55, 0.45, 0.35]) {
+      for (const type of types.slice(0, 1)) {
+        const blob = await encodeAt(c, type, q);
+        if (blob && blob.size <= budget) { best = { blob, w: c.width, h: c.height, type }; break; }
+      }
+      if (best) break;
     }
   }
-  throw new Error("couldn't shrink the photo enough");
+  if (!best) throw new Error("couldn't shrink the photo enough");
+  return { bytes: [...new Uint8Array(await best.blob.arrayBuffer())], w: best.w, h: best.h, type: best.type };
 }
-$("photo").onchange = async e => {
-  const file = e.target.files?.[0];
-  e.target.value = "";
-  if (!file) return;
+// "≈ 12 s" for each quality option in the current mode, so the trade-off is visible before choosing.
+function labelQualities() {
+  const prof = PROFILES[effectiveMode()], size = chunkSize(effectiveMode());
+  for (const o of $("photo-quality").options) {
+    const n = Math.ceil(PHOTO_QUALITY[o.value].budget / size);
+    const sec = n * (frameSamples(prof, 48000, size) / 48000 + 0.16);
+    o.textContent = `${o.value[0].toUpperCase() + o.value.slice(1)} · up to ${sec < 90 ? Math.round(sec) + " s" : (sec / 60).toFixed(1) + " min"}`;
+  }
+}
+async function preparePhoto() {
+  if (!photoFile) return;
+  $("photo-info").textContent = "Shrinking…";
   try {
-    const t = await makeThumbnail(file);
+    const t = await makeThumbnail(photoFile, PHOTO_QUALITY[$("photo-quality").value]);
     photo = t.bytes;
-    const url = URL.createObjectURL(new Blob([new Uint8Array(photo)], { type: "image/jpeg" }));
-    $("photo-preview").src = url;
-    $("photo-preview").hidden = $("photo-clear").hidden = false;
-    $("photo-info").textContent = `${t.w}×${t.h} thumbnail. Sends instead of the text; best in Turbo or Ultra.`;
+    $("photo-preview").src = URL.createObjectURL(new Blob([new Uint8Array(photo)], { type: t.type }));
+    $("photo-preview").hidden = $("photo-clear").hidden = $("photo-quality").hidden = false;
+    $("photo-info").textContent = `${t.w}×${t.h} ${t.type === "image/webp" ? "WebP" : "JPEG"}. Sends instead of the text.`;
   } catch (err) {
+    photo = null;
     $("photo-info").textContent = `Couldn't use that photo: ${err.message}`;
   }
+  labelQualities();
   updateSize();
+}
+$("photo").onchange = e => {
+  photoFile = e.target.files?.[0] || photoFile;
+  e.target.value = "";
+  preparePhoto();
 };
+$("photo-quality").onchange = preparePhoto;
+relabelPhotoQualities = labelQualities;
 $("photo-clear").onclick = () => {
-  photo = null;
-  $("photo-preview").hidden = $("photo-clear").hidden = true;
+  photo = photoFile = null;
+  $("photo-preview").hidden = $("photo-clear").hidden = $("photo-quality").hidden = true;
   $("photo-info").textContent = "";
   updateSize();
 };
@@ -588,8 +627,9 @@ async function showMessage(done, f) {
 function renderMessage(li, res, done, f) {
   li.className = "ok";
   if (res.image) {
-    const url = URL.createObjectURL(new Blob([new Uint8Array(res.image)], { type: "image/jpeg" }));
-    li.innerHTML = `<img class="received-photo" alt="Photo received through sound" /><div class="meta"><span>${now()}</span><span>${f.profile}</span><span>📷 ${(res.image.length / 1024).toFixed(1)} KB · ${done.total} chunk${done.total > 1 ? "s" : ""}</span>${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? '<span class="badge warn">⚠ possible replay</span>' : ""}<a download="airgap-photo.jpg">Save</a></div>`;
+    const type = imageType(res.image);
+    const url = URL.createObjectURL(new Blob([new Uint8Array(res.image)], { type }));
+    li.innerHTML = `<img class="received-photo" alt="Photo received through sound" /><div class="meta"><span>${now()}</span><span>${f.profile}</span><span>📷 ${(res.image.length / 1024).toFixed(1)} KB · ${done.total} chunk${done.total > 1 ? "s" : ""}</span>${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? '<span class="badge warn">⚠ possible replay</span>' : ""}<a download="airgap-photo.${type === "image/webp" ? "webp" : "jpg"}">Save</a></div>`;
     li.querySelector("img").src = url;
     li.querySelector("a").href = url;
     return;

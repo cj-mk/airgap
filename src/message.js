@@ -4,7 +4,7 @@ import { FLAGS } from "./modem.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
 export const CHUNK_BYTES = 64;
-export const MAX_PACKED_BYTES = 8000;
+export const MAX_PACKED_BYTES = 12500; // also keeps every mode under 255 chunks (the header's 1-byte count)
 /**
  * Bytes per chunk for each mode. Every chunk pays a fixed cost (sync chirp + header), so fast modes
  * use bigger chunks (up to 180 bytes, the most one Reed–Solomon codeword can protect here); slow

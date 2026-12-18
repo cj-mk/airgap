@@ -32,6 +32,12 @@
         <label class="button-like small" for="photo">📷 Photo</label>
         <input type="file" id="photo" accept="image/*" hidden />
         <img id="photo-preview" alt="Photo to send" hidden />
+        <select id="photo-quality" aria-label="Photo quality" hidden>
+          <option value="small">Small</option>
+          <option value="standard" selected>Standard</option>
+          <option value="high">High</option>
+          <option value="best">Best</option>
+        </select>
         <span id="photo-info" class="hint"></span>
         <button id="photo-clear" class="small" hidden aria-label="Remove photo">✕</button>
       </div>

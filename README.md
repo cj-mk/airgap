@@ -142,7 +142,16 @@ I built this with Claude Code. I directed the design (chirp sync, MFSK with freq
 
 ## Photos 📷
 
-Pick a photo on the Send tab and AirGap turns it into a small JPEG thumbnail. It tries 192 px down to 72 px, and JPEG quality 0.7 down to 0.3, until the file fits in about 2.4 KB. Then it sends the thumbnail the same way as text: split into chunks, repaired, re-sent if pieces are lost, and optionally encrypted. The receiver shows the picture in its inbox with a Save link. A 160×106 photo takes about 10 s in Ultra. In Fast it takes nearly 2 minutes, because sound really is a narrow pipe.
+Pick a photo on the Send tab, then choose a quality. Each option is labelled with how long it takes in the current mode:
+
+| Quality | Budget | Typical result | Ultra | Fast |
+|---|---|---|---|---|
+| Small | 1.2 KB | 93×62 | ~5 s | ~55 s |
+| Standard | 2.4 KB | 192×128 | ~10 s | ~2 min |
+| High | 6 KB | 320×213 | ~23 s | ~4.5 min |
+| Best | 12 KB | 451×300 | ~48 s | ~9 min |
+
+The app tries the largest size first and lowers the quality step by step (0.85 down to 0.35) before it shrinks the picture, because a bigger image at moderate quality looks better than a tiny sharp one. It encodes WebP where the browser can, because WebP looks clearly better than JPEG at these sizes. Browsers that can't encode WebP fall back to JPEG. The receiver tells the two formats apart from the file's first bytes. Photos are sent like text: chunked, repaired, re-sent if pieces are lost, and optionally encrypted.
 
 ## Chunk size per mode
 
