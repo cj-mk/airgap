@@ -5,9 +5,10 @@
 //            sending receipts back, and tallying range tests.
 import { modulateFrame, frameSamples, FLAGS } from "./modem.js";
 import { PROFILES, maxFreq } from "./profiles.js";
-import { pack, unpack, chunk, Reassembler, ackPayload, parseAck, deliver, CHUNK_BYTES, testText, RANGE_COUNT } from "./message.js";
+import { pack, unpack, chunk, Reassembler, ackPayload, parseAck, deliver, CHUNK_BYTES, testText, RANGE_COUNT, newKeyPair, pairKey, passphraseStrength } from "./message.js";
 import { encodeWav } from "./wav.js";
 
+export const VERSION = "2.6";
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -58,17 +59,35 @@ function askForTap(text, onTap = () => {}) {
   });
 }
 const mode = () => document.querySelector('input[name="mode"]:checked').value;
+
+// ---------- Auto mode: link adaptation ----------
+// A simple version of what Wi-Fi does: climb to a faster mode after two clean first-try
+// deliveries, drop to a sturdier one as soon as chunks go missing.
+const LADDER = ["robust", "fast", "turbo"];
+const auto = {
+  current: (() => { try { return localStorage.getItem("airgap-auto") || "fast"; } catch { return "fast"; } })(),
+  streak: 0,
+  update({ delivered, rounds }) {
+    let i = LADDER.indexOf(this.current);
+    if (delivered && rounds === 1) { if (++this.streak >= 2 && i < LADDER.length - 1) { i++; this.streak = 0; } }
+    else { this.streak = 0; if (i > 0) i--; }
+    this.current = LADDER[i];
+    try { localStorage.setItem("airgap-auto", this.current); } catch {}
+  },
+};
+const effectiveMode = () => (mode() === "auto" ? auto.current : mode());
 const randomId = () => 1 + Math.floor(Math.random() * 254);
 
 // ============================ tabs ============================
 function selectTab(name) {
-  for (const t of ["send", "receive"]) {
+  for (const t of ["send", "receive", "forum"]) {
     $(`tab-${t}`).setAttribute("aria-selected", String(t === name));
     $(t).hidden = t !== name;
   }
 }
 $("tab-send").onclick = () => selectTab("send");
 $("tab-receive").onclick = () => selectTab("receive");
+$("tab-forum").onclick = () => selectTab("forum");
 if (!matchMedia("(pointer: coarse)").matches) selectTab("receive"); // phones send, laptops receive
 
 // ============================ microphone listener ============================
@@ -206,6 +225,7 @@ class Transmission {
 
 let tx = null;
 const ownMsgIds = new Set();
+const ackWaiters = new Map();
 function setSending(on) {
   $("btn-send").hidden = on;
   $("btn-range").disabled = on;
@@ -222,22 +242,27 @@ $("btn-pause").onclick = () => {
   if (tx.paused) { tx.resume(); $("btn-pause").textContent = "Pause ❚❚"; sendStatus("Resumed: re-sending the interrupted chunk…", "busy"); }
   else { tx.pause(); $("btn-pause").textContent = "Resume ▶"; sendStatus("Paused. Resume re-sends the interrupted chunk from its start.", "busy"); }
 };
-$("btn-stop").onclick = () => tx?.stop();
+$("btn-stop").onclick = () => {
+  tx?.stop();
+  for (const resolve of [...ackWaiters.values()]) resolve(null); // stop waiting for receipts too
+};
 
 // ============================ send ============================
 let packed = null; // cache of the last pack() for the size display
+let pairing = null; // { key, code } after a successful pairing
+const sendOpts = () => ($("use-pair").checked && pairing ? { key: pairing.key } : { passphrase: $("pass-send").value });
 
 async function updateSize() {
   const text = $("message").value;
   if (!text) { $("size").textContent = ""; $("duration").textContent = ""; $("btn-send").disabled = $("btn-wav").disabled = true; return; }
   try {
-    const p = await pack(text, { passphrase: $("pass-send").value });
+    const p = await pack(text, sendOpts());
     packed = { text, pass: $("pass-send").value, ...p };
     const raw = enc.encode(text).length, parts = chunk(p.bytes);
-    const ms = parts.reduce((s, c) => s + frameSamples(PROFILES[mode()], 48000, c.length) / 48, 0) + 80 * parts.length;
-    const notes = [p.flags & FLAGS.COMPRESSED ? `compressed ${raw}→${p.bytes.length - (p.flags & FLAGS.ENCRYPTED ? 16 : 0)} bytes` : `${raw} bytes`, p.flags & FLAGS.ENCRYPTED ? "🔒 encrypted (+16)" : null, `${parts.length} chunk${parts.length > 1 ? "s" : ""}`];
+    const ms = parts.reduce((s, c) => s + frameSamples(PROFILES[effectiveMode()], 48000, c.length) / 48, 0) + 80 * parts.length;
+    const notes = [p.flags & FLAGS.COMPRESSED ? `${p.flags & FLAGS.ENCRYPTED ? `compressed from ${raw} bytes` : `compressed ${raw}→${p.bytes.length} bytes`}` : `${raw} bytes`, p.flags & FLAGS.ENCRYPTED ? (p.flags & FLAGS.PAIRED ? "🔑 encrypted to paired device" : "🔒 encrypted") : null, `${parts.length} chunk${parts.length > 1 ? "s" : ""}`];
     $("size").textContent = notes.filter(Boolean).join(" · ");
-    $("duration").textContent = `≈ ${(ms / 1000).toFixed(1)} s of sound`;
+    $("duration").textContent = `≈ ${(ms / 1000).toFixed(1)} s of sound${mode() === "auto" ? ` (Auto: ${auto.current})` : ""}`;
     $("btn-send").disabled = $("btn-wav").disabled = false;
   } catch (e) {
     $("size").textContent = e.message;
@@ -245,13 +270,15 @@ async function updateSize() {
   }
 }
 for (const id of ["message", "pass-send"]) $(id).oninput = updateSize;
+$("use-pair").onchange = updateSize;
 document.querySelectorAll('input[name="mode"]').forEach(r => (r.onchange = updateSize));
 updateSize();
 
 $("btn-send").onclick = async () => {
   unlockAudio();
-  const profile = mode(), confirm = $("confirm").checked, volume = +$("volume").value;
-  const { bytes, flags } = await pack($("message").value, { passphrase: $("pass-send").value });
+  const isAuto = mode() === "auto";
+  const profile = effectiveMode(), confirm = isAuto || $("confirm").checked, volume = +$("volume").value;
+  const { bytes, flags } = await pack($("message").value, sendOpts());
   const parts = chunk(bytes), msgId = randomId(), total = parts.length;
   ownMsgIds.add(msgId);
   const frame = i => modulateFrame(parts[i], profile, SR, { flags, msgId, seq: i, total }, { volume, lead: 0.08 });
@@ -277,7 +304,14 @@ $("btn-send").onclick = async () => {
         ackTimeoutMs: ackMs,
         onProgress: ({ round, sending }) => round > 1 && sendStatus(`Receipt says ${sending.length} chunk${sending.length > 1 ? "s" : ""} missing: re-sending (round ${round})…`, "busy"),
       });
-      sendStatus(res.delivered ? `Delivered ✓ (${res.rounds === 1 ? "first try" : `${res.rounds} rounds`})` : `Not confirmed: no receipt after ${res.rounds} rounds. Is the other device listening with receipts on?`, res.delivered ? "ok" : "bad");
+      let note = "";
+      if (isAuto) {
+        const before = auto.current;
+        auto.update(res);
+        note = auto.current !== before ? ` Auto: switching to ${auto.current} for the next message.` : ` (${profile} mode)`;
+        updateSize();
+      }
+      sendStatus((res.delivered ? `Delivered ✓ (${res.rounds === 1 ? "first try" : `${res.rounds} rounds`})` : `Not confirmed: no receipt after ${res.rounds} rounds. Is the other device listening with receipts on?`) + note, res.delivered ? "ok" : "bad");
     }
   } catch (e) {
     sendStatus(e.message === "stopped" ? "Stopped." : `Error: ${e.message}`, "bad");
@@ -288,7 +322,6 @@ $("btn-send").onclick = async () => {
 };
 
 /** Listen for a receipt for msgId. Starts the microphone if it isn't already on. */
-const ackWaiters = new Map();
 async function waitForAck(msgId, timeoutMs) {
   sendStatus("Waiting for receipt…", "busy");
   try { await listener.start("sender"); } catch { sendStatus("Microphone unavailable, so receipts can't be heard.", "bad"); return null; }
@@ -303,8 +336,8 @@ async function waitForAck(msgId, timeoutMs) {
 }
 
 $("btn-wav").onclick = async () => {
-  const sr = 48000, profile = mode();
-  const { bytes, flags } = await pack($("message").value, { passphrase: $("pass-send").value });
+  const sr = 48000, profile = effectiveMode();
+  const { bytes, flags } = await pack($("message").value, sendOpts());
   const parts = chunk(bytes), msgId = randomId();
   const frames = parts.map((c, i) => modulateFrame(c, profile, sr, { flags, msgId, seq: i, total: parts.length }, { volume: +$("volume").value }));
   const all = new Float32Array(frames.reduce((s, f) => s + f.length, 0));
@@ -318,7 +351,7 @@ $("btn-wav").onclick = async () => {
 // ============================ range test (sender) ============================
 $("btn-range").onclick = async () => {
   unlockAudio();
-  const profile = mode(), run = randomId(), volume = +$("volume").value;
+  const profile = effectiveMode(), run = randomId(), volume = +$("volume").value;
   tx = new Transmission();
   setSending(true);
   try {
@@ -385,13 +418,15 @@ function idleStatus() {
 }
 
 function onDetect({ profile, header, etaMs }) {
-  if (!receiving) return;
+  lastActivity = performance.now(); // someone is transmitting: the forum waits its turn
   if (header && ownMsgIds.has(header.msgId)) return;
+  if (forumOn && header && header.flags & FLAGS.FORUM) return forumStatus(`Someone is posting (${profile})…`);
+  if (!receiving) return;
   $("rx-status").textContent = header ? `Incoming (${profile}${header.total > 1 ? `, chunk ${header.seq + 1}/${header.total}` : ""})…` : `Incoming (${profile})…`;
   $("rx-status").className = "status busy";
   // Receipt timing: if this isn't the last chunk, plan a receipt for when the whole burst
   // should be over (in case the last chunk gets lost), unless the last chunk arrives first.
-  if (header && !(header.flags & (FLAGS.ACK | FLAGS.TEST)) && etaMs != null) {
+  if (header && !(header.flags & (FLAGS.ACK | FLAGS.TEST | FLAGS.FORUM)) && etaMs != null) {
     const rest = (header.total - 1 - header.seq) * (frameSamples(PROFILES[profile], 48000, CHUNK_BYTES) / 48 + 120);
     scheduleReceipt(header.msgId, etaMs + rest + RECEIPT_DELAY_MS);
   }
@@ -405,9 +440,12 @@ function onFrame(f) {
     ackWaiters.get(ack.msgId)?.(ack);
     return;
   }
+  lastActivity = performance.now();
+  if (f.ok && ownMsgIds.has(f.header.msgId)) return; // hearing ourselves
+  if (f.ok && f.header.flags & FLAGS.PAIR) return onPairFrame(f);
+  if (f.ok && f.header.flags & FLAGS.FORUM) return forumOn && forumFrame(f);
   if (!receiving) return;
   idleStatus();
-  if (f.ok && ownMsgIds.has(f.header.msgId)) return; // hearing ourselves
   if (f.ok && f.header.flags & FLAGS.TEST) return rangeAdd(f);
   if (!f.ok) {
     if (!(f.header && $("receipts").checked)) addFailure(f); // with receipts on, the sender will re-send it
@@ -475,11 +513,11 @@ function showPartial(msgId) {
 }
 
 async function showMessage(done, f) {
-  const res = await unpack(done.bytes, done.flags, $("pass-recv").value);
+  const res = await unpack(done.bytes, done.flags, $("pass-recv").value, pairing?.key);
   const li = inboxRow(res.locked ? "locked" : "ok");
   if (res.locked) {
     li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span><span class="badge">🔒 encrypted</span></div>`;
-    li.querySelector(".text").textContent = res.wrongPassphrase ? "🔒 Encrypted message: wrong passphrase." : "🔒 Encrypted message: enter the passphrase above to read it.";
+    li.querySelector(".text").textContent = res.paired ? "🔑 Message for a paired device: pair with the sender to read it." : res.wrongPassphrase ? "🔒 Encrypted message: wrong passphrase." : "🔒 Encrypted message: enter the passphrase above to read it.";
     lockedRows.push({ li, done, f });
     return;
   }
@@ -488,14 +526,14 @@ async function showMessage(done, f) {
 
 function renderMessage(li, res, done, f) {
   li.className = "ok";
-  li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span>${done.total > 1 ? `<span>${done.total} chunks</span>` : ""}${res.compressed ? '<span class="badge">compressed</span>' : ""}${res.encrypted ? '<span class="badge">🔒 decrypted</span>' : ""}<span>SNR ${f.snrDb.toFixed(0)} dB</span><span>${f.corrected} byte${f.corrected === 1 ? "" : "s"} repaired</span><button>Copy</button></div>`;
+  li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span>${done.total > 1 ? `<span>${done.total} chunks</span>` : ""}${res.compressed ? '<span class="badge">compressed</span>' : ""}${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? `<span class="badge warn">⚠ possible replay: sent ${Math.round(Math.abs(res.ageSec) / 60)} min ${res.ageSec < 0 ? "in the future" : "ago"}</span>` : ""}<span>SNR ${f.snrDb.toFixed(0)} dB</span><span>${f.corrected} byte${f.corrected === 1 ? "" : "s"} repaired</span><button>Copy</button></div>`;
   linkify(li.querySelector(".text"), res.text);
   li.querySelector("button").onclick = () => navigator.clipboard?.writeText(res.text);
 }
 
 $("pass-recv").oninput = async () => {
   for (const row of lockedRows.slice()) {
-    const res = await unpack(row.done.bytes, row.done.flags, $("pass-recv").value);
+    const res = await unpack(row.done.bytes, row.done.flags, $("pass-recv").value, pairing?.key);
     if (!res.locked) {
       renderMessage(row.li, res, row.done, row.f);
       lockedRows.splice(lockedRows.indexOf(row), 1);
@@ -575,6 +613,212 @@ $("btn-range-copy").onclick = () => {
   $("range-copied").textContent = "Copied as a Markdown table";
 };
 
+// ============================ pairing ============================
+// Initiator: play [1, public key], listen for [2, their public key]. Responder: on hearing a request,
+// ask the user; on Accept, play [2, own public key]. Both then derive the same AES key (ECDH + HKDF)
+// and show the same safety code; matching codes mean nobody swapped keys in mid-air.
+let pendingPair = null, incomingPair = null;
+
+function setPairStatus(text, cls = "hint") {
+  for (const id of ["pair-status", "pair-status-rx"]) { $(id).textContent = text; $(id).className = cls; }
+}
+function showPaired() {
+  setPairStatus(`Paired ✓ Check both screens show ${pairing.code}. If they don't match, someone interfered: pair again.`, "status ok");
+  $("use-pair").disabled = false;
+  $("use-pair").checked = true;
+  updateSize();
+  $("pass-recv").oninput(); // unlock any paired messages already received
+}
+
+$("btn-pair").onclick = async () => {
+  unlockAudio();
+  $("btn-pair").disabled = true;
+  try {
+    const { kp, pub } = await newKeyPair();
+    const msgId = randomId();
+    ownMsgIds.add(msgId);
+    pendingPair = { kp, pub };
+    setPairStatus("Sending a pairing request… the other device should be on Receive or Forum, listening.", "status busy");
+    await new Transmission().play(modulateFrame([1, ...pub], "fast", SR, { flags: FLAGS.PAIR, msgId }, { volume: +$("volume").value, lead: 0.08 }));
+    setPairStatus("Waiting for the other device to accept…", "status busy");
+    await listener.start("pair");
+    const peer = await new Promise(r => { pendingPair.resolve = r; setTimeout(() => r(null), 30000); });
+    listener.stop("pair");
+    if (!peer) return setPairStatus("No reply. Make sure the other device is listening, then try again.", "status bad");
+    pairing = await pairKey(kp, pub, peer);
+    showPaired();
+  } catch (e) {
+    setPairStatus(`Pairing failed: ${e.message}`, "status bad");
+  } finally {
+    pendingPair = null;
+    $("btn-pair").disabled = false;
+  }
+};
+
+function onPairFrame(f) {
+  const [type, ...pub] = f.data;
+  if (type === 2 && pendingPair?.resolve) return pendingPair.resolve(pub);
+  if (type === 1 && (receiving || forumOn)) {
+    incomingPair = pub;
+    $("pair-banner").hidden = false;
+  }
+}
+
+$("btn-pair-decline").onclick = () => { $("pair-banner").hidden = true; incomingPair = null; };
+$("btn-pair-accept").onclick = async () => {
+  unlockAudio();
+  $("pair-banner").hidden = true;
+  const peer = incomingPair;
+  incomingPair = null;
+  if (!peer) return;
+  try {
+    const { kp, pub } = await newKeyPair();
+    const msgId = randomId();
+    ownMsgIds.add(msgId);
+    pairing = await pairKey(kp, pub, peer);
+    setPairStatus("Replying to the pairing request…", "status busy");
+    await new Transmission().play(modulateFrame([2, ...pub], "fast", SR, { flags: FLAGS.PAIR, msgId }, { volume: 0.9, lead: 0.08 }));
+    showPaired();
+  } catch (e) {
+    setPairStatus(`Pairing failed: ${e.message}`, "status bad");
+  }
+};
+
+// ---------- passphrase strength ----------
+for (const [input, meter] of [["pass-send", "pass-send-meter"], ["forum-pass", "forum-pass-meter"]]) {
+  const el = $(input), prev = el.oninput;
+  el.addEventListener("input", () => {
+    const s = passphraseStrength(el.value);
+    $(meter).textContent = s ? `${s.label === "weak" ? "⚠ Weak" : s.label === "okay" ? "Okay" : "Strong"}: an attacker with one gaming GPU would need ~${s.crack} to guess it (~${s.bits} bits).${s.label !== "strong" ? " Four or more random words are much stronger." : ""}` : "";
+    $(meter).className = `hint meter ${s?.label ?? ""}`;
+  });
+}
+
+// ============================ forum ============================
+// Broadcast chat: every post goes to everyone in earshot. No receipts (many listeners would all
+// reply at once); instead each post is sent TWICE and duplicates are dropped, and a device waits
+// for a quiet gap before posting ("listen before talk"), like early radio networks did.
+let forumOn = false, lastActivity = 0, posting = false;
+const forumSeen = new Set(), forumReasm = new Reassembler(), forumLocked = [];
+const SEP = "\u001f"; // separates the nickname from the text inside a post
+
+function forumStatus(text, cls = "busy") {
+  $("forum-status").textContent = text;
+  $("forum-status").className = `status ${cls}`;
+}
+const nick = () => ($("nick").value.trim() || "anon").slice(0, 16);
+try { $("nick").value = localStorage.getItem("airgap-nick") || ""; } catch {}
+$("nick").oninput = () => { try { localStorage.setItem("airgap-nick", $("nick").value); } catch {} };
+
+$("btn-join").onclick = async () => {
+  unlockAudio();
+  if (forumOn) {
+    forumOn = false;
+    listener.stop("forum");
+    $("btn-join").textContent = "Join 🎙";
+    return forumStatus("Left the forum. You can still post; you just won't hear replies.", "");
+  }
+  try {
+    await listener.start("forum");
+    forumOn = true;
+    $("btn-join").textContent = "Leave";
+    forumStatus("Listening for posts from everyone nearby…", "live");
+  } catch (e) {
+    forumStatus(e.name === "NotAllowedError" ? "Microphone permission denied" : `Couldn't start: ${e.message}`, "bad");
+  }
+};
+
+const hue = name => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+
+function feedItem({ who, text, mine = false, meta = "", locked = false }) {
+  const feed = $("feed");
+  feed.querySelector(".empty")?.remove();
+  const li = document.createElement("li");
+  if (mine) li.className = "mine";
+  li.innerHTML = `<div class="who"></div><div class="body"></div><div class="meta"></div>`;
+  li.querySelector(".who").textContent = mine ? `${who} (you)` : who;
+  li.querySelector(".who").style.color = `hsl(${hue(who)} 70% 65%)`;
+  if (locked) li.querySelector(".body").textContent = "🔒 Encrypted post: enter the group passphrase in Forum options to read it.";
+  else linkify(li.querySelector(".body"), text);
+  li.querySelector(".meta").textContent = `${now()}${meta ? " · " + meta : ""}`;
+  feed.append(li);
+  feed.scrollTop = feed.scrollHeight;
+  return li;
+}
+
+async function forumFrame(f) {
+  const done = forumReasm.add(f.header, f.data);
+  if (!done || forumSeen.has(done.msgId + ":" + done.bytes.length)) return;
+  forumSeen.add(done.msgId + ":" + done.bytes.length); // the second copy of a post is ignored
+  forumStatus("Listening for posts from everyone nearby…", "live");
+  const res = await unpack(done.bytes, done.flags, $("forum-pass").value);
+  if (res.locked) {
+    const li = feedItem({ who: "someone", text: "", locked: true, meta: f.profile });
+    forumLocked.push({ li, done, f });
+    return;
+  }
+  const [who, ...rest] = res.text.split(SEP);
+  feedItem({ who: who || "anon", text: rest.join(SEP), meta: `${f.profile}${res.encrypted ? " · 🔒" : ""}` });
+}
+
+$("forum-pass").oninput = async () => {
+  for (const row of forumLocked.slice()) {
+    const res = await unpack(row.done.bytes, row.done.flags, $("forum-pass").value);
+    if (res.locked) continue;
+    const [who, ...rest] = res.text.split(SEP);
+    row.li.querySelector(".who").textContent = who;
+    row.li.querySelector(".who").style.color = `hsl(${hue(who)} 70% 65%)`;
+    row.li.querySelector(".body").textContent = "";
+    linkify(row.li.querySelector(".body"), rest.join(SEP));
+    forumLocked.splice(forumLocked.indexOf(row), 1);
+  }
+};
+
+/** Wait until nobody has been transmitting for a moment (plus a random back-off), up to 20 s. */
+async function waitForQuiet() {
+  if (!forumOn) return;
+  const until = performance.now() + 20000;
+  for (;;) {
+    const quietFor = performance.now() - lastActivity;
+    if (quietFor > 1500 || performance.now() > until) break;
+    forumStatus("Waiting for a gap in the conversation…");
+    await sleep(300);
+  }
+  await sleep(Math.random() * 600); // random back-off, so two people waiting don't start together
+}
+
+async function post() {
+  const text = $("post").value.trim();
+  if (!text || posting) return;
+  unlockAudio();
+  posting = true;
+  $("btn-post").disabled = true;
+  const profile = $("forum-mode").value, who = nick();
+  try {
+    const { bytes, flags } = await pack(`${who}${SEP}${text}`, { passphrase: $("forum-pass").value });
+    const parts = chunk(bytes), msgId = randomId(), total = parts.length;
+    ownMsgIds.add(msgId);
+    $("post").value = "";
+    const li = feedItem({ who, text, mine: true, meta: "sending…" });
+    await waitForQuiet();
+    const t = new Transmission();
+    for (let copy = 1; copy <= 2; copy++) {
+      forumStatus(`Posting (${profile}${copy === 2 ? ", second copy" : ""})…`);
+      for (let i = 0; i < total; i++) await t.play(modulateFrame(parts[i], profile, SR, { flags: flags | FLAGS.FORUM, msgId, seq: i, total }, { volume: 0.9, lead: 0.08 }));
+      if (copy === 1) await sleep(900);
+    }
+    li.querySelector(".meta").textContent = `${now()} · ${profile} · sent ✓`;
+    forumStatus(forumOn ? "Listening for posts from everyone nearby…" : "Posted. Join to hear replies.", forumOn ? "live" : "ok");
+  } catch (e) {
+    forumStatus(`Couldn't post: ${e.message}`, "bad");
+  } finally {
+    posting = false;
+    $("btn-post").disabled = false;
+  }
+}
+$("btn-post").onclick = post;
+$("post").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); post(); } };
+
 // ============================ spectrogram ============================
 function drawSpectrogram() {
   const c = $("spectrogram"), g = c.getContext("2d");
@@ -611,7 +855,15 @@ function drawSpectrogram() {
 
 // ============================ offline ============================
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
-  navigator.serviceWorker.register("sw.js").catch(() => {});
+  // When a newer version's service worker takes over, reload once so the new code actually runs
+  // (otherwise a page can keep running an old copy after an update).
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (hadController && !reloaded && !tx && !receiving) { reloaded = true; location.reload(); }
+  });
+  navigator.serviceWorker.register("sw.js").then(r => r.update()).catch(() => {});
 }
+$("version").textContent = $("version-top").textContent = `v${VERSION}`;
 
-window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, linkify, listener, contexts: () => ({ capCtx }), player, SILENT_URL, frames: () => frameCount };
+window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, auto, forum: () => ({ forumOn, seen: forumSeen.size }), linkify, listener, contexts: () => ({ capCtx }), player, SILENT_URL, frames: () => frameCount };

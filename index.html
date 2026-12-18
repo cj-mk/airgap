@@ -15,10 +15,11 @@
       <svg class="logo" viewBox="0 0 64 24" aria-hidden="true"><path d="M2 12 Q 8 2 14 12 T 26 12 T 38 12 T 50 12 T 62 12" /></svg>
       <h1>AirGap</h1>
     </div>
-    <p class="tagline">Send text from one device to another using only sound. No Wi-Fi, no Bluetooth, no pairing.</p>
+    <p class="tagline">Send text from one device to another using only sound. No Wi-Fi, no Bluetooth, no pairing. <span class="ver" id="version-top"></span></p>
     <nav class="tabs" role="tablist">
       <button role="tab" id="tab-send" aria-selected="true" aria-controls="send">Send</button>
       <button role="tab" id="tab-receive" aria-selected="false" aria-controls="receive">Receive</button>
+      <button role="tab" id="tab-forum" aria-selected="false" aria-controls="forum">Forum</button>
     </nav>
   </header>
 
@@ -31,7 +32,9 @@
 
       <div class="label">Mode</div>
       <div class="modes" role="radiogroup" aria-label="Mode">
-        <label class="mode"><input type="radio" name="mode" value="fast" checked /><span><strong>Fast</strong><small>good default · audible chirps</small></span></label>
+        <label class="mode"><input type="radio" name="mode" value="auto" checked /><span><strong>Auto</strong><small>picks the fastest mode that's working for you (uses delivery confirmation)</small></span></label>
+        <label class="mode"><input type="radio" name="mode" value="fast" /><span><strong>Fast</strong><small>good default · audible chirps</small></span></label>
+        <label class="mode"><input type="radio" name="mode" value="party" /><span><strong>Party</strong><small>high-pitched, above people's voices · for busy rooms</small></span></label>
         <label class="mode"><input type="radio" name="mode" value="turbo" /><span><strong>Turbo</strong><small>~3× faster · phase-encoded · close range, quiet room</small></span></label>
         <label class="mode"><input type="radio" name="mode" value="robust" /><span><strong>Robust</strong><small>slow · survives echoey rooms and distance</small></span></label>
         <label class="mode"><input type="radio" name="mode" value="quiet" /><span><strong>Quiet</strong><small>near-ultrasonic, barely audible · needs a good speaker</small></span></label>
@@ -41,6 +44,12 @@
         <summary>Options</summary>
         <label class="label" for="pass-send">Passphrase (optional, encrypts the message)</label>
         <input type="text" id="pass-send" autocomplete="off" placeholder="leave empty to send in the clear" />
+        <div id="pass-send-meter" class="hint meter"></div>
+        <div class="row pairing">
+          <button id="btn-pair">🔑 Pair with a nearby device</button>
+          <span id="pair-status" class="hint">Not paired. Pairing creates a private key between two devices over sound, so no passphrase is needed.</span>
+        </div>
+        <label class="check"><input type="checkbox" id="use-pair" disabled /> Encrypt to the paired device</label>
         <label class="check"><input type="checkbox" id="confirm" /> Confirm delivery: the receiver chirps back a receipt and lost chunks are re-sent automatically (uses this device's microphone too)</label>
         <label class="label" for="volume">Volume</label>
         <input type="range" id="volume" min="0.1" max="1" step="0.05" value="0.9" />
@@ -74,6 +83,7 @@
       </div>
       <label class="label" for="pass-recv">Passphrase for encrypted messages</label>
       <input type="text" id="pass-recv" autocomplete="off" placeholder="only needed for 🔒 messages" />
+      <p id="pair-status-rx" class="hint"></p>
       <div class="scope">
         <canvas id="spectrogram" aria-label="Live spectrogram of the microphone input"></canvas>
         <div class="scope-legend"><span>0 kHz</span><span>frequency →</span><span id="scope-max">20 kHz</span></div>
@@ -91,6 +101,32 @@
       <h2 class="label">Received</h2>
       <ol id="inbox" class="inbox" aria-live="polite"><li class="empty">Nothing yet. Open this page on another device, choose Send, and hold it near this one.</li></ol>
     </section>
+    <!-- FORUM -->
+    <section id="forum" role="tabpanel" aria-labelledby="tab-forum" hidden>
+      <div class="forum-head">
+        <input type="text" id="nick" maxlength="16" placeholder="Your name" aria-label="Your name" />
+        <button id="btn-join" class="primary">Join 🎙</button>
+      </div>
+      <p id="forum-status" class="status" role="status" aria-live="polite">Join to hear posts from everyone nearby. Anyone in earshot with this page open can read and post.</p>
+      <details class="options">
+        <summary>Forum options</summary>
+        <label class="label" for="forum-mode">Mode</label>
+        <select id="forum-mode">
+          <option value="party" selected>Party: above people's voices (best in busy rooms)</option>
+          <option value="fast">Fast</option>
+          <option value="turbo">Turbo: close range, quiet room</option>
+          <option value="robust">Robust: echoey rooms, distance</option>
+        </select>
+        <label class="label" for="forum-pass">Group passphrase (optional)</label>
+        <input type="text" id="forum-pass" autocomplete="off" placeholder="only people who know it can read your posts" />
+        <div id="forum-pass-meter" class="hint meter"></div>
+      </details>
+      <ol id="feed" class="feed" aria-live="polite"><li class="empty">No posts yet. Say hello 👋</li></ol>
+      <div class="compose">
+        <textarea id="post" rows="2" placeholder="Post to everyone nearby…"></textarea>
+        <button id="btn-post" class="primary">Post</button>
+      </div>
+    </section>
   </main>
 
   <details class="how">
@@ -101,12 +137,18 @@
       <li><strong>Squeeze, lock, protect.</strong> Text is Huffman-compressed, optionally encrypted with your passphrase (AES-GCM), split into chunks, and protected with Reed–Solomon error correction (the same maths as QR codes). A checksum guarantees you never see a wrong message.</li>
       <li><strong>Receipts.</strong> With delivery confirmation on, the receiver chirps back which chunks arrived and the sender re-sends only the missing ones.</li>
     </ol>
-    <p><a href="https://github.com/cj-mk/airgap">Source code, maths and benchmarks on GitHub</a> · built with Claude Code</p>
+    <p><a href="https://github.com/cj-mk/airgap">Source code, maths and benchmarks on GitHub</a> · built with Claude Code · <span id="version"></span></p>
   </details>
 
   <div id="sound-banner" class="sound-banner" role="alertdialog" aria-live="assertive" hidden>
     <span id="sound-text">Your browser paused the sound.</span>
     <button id="btn-sound" class="primary">🔊 Tap to allow sound</button>
+  </div>
+
+  <div id="pair-banner" class="sound-banner" role="alertdialog" hidden>
+    <span>🔑 A nearby device wants to pair with this one.</span>
+    <button id="btn-pair-accept" class="primary">Accept</button>
+    <button id="btn-pair-decline">Ignore</button>
   </div>
 
   <script type="module" src="src/app.js"></script>

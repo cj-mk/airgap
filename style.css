@@ -104,3 +104,24 @@ input[type="text"]:focus { outline: 2px solid var(--accent); outline-offset: 2px
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); max-width: calc(100% - 24px);
 }
 .sound-banner span { color: var(--warn); }
+.ver { font: 0.75rem var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; margin-left: 4px; }
+
+/* ---- Forum ---- */
+select { width: 100%; }
+.forum-head { display: flex; gap: 10px; }
+.forum-head input { flex: 1; }
+.feed { list-style: none; padding: 0; margin: 16px 0; display: flex; flex-direction: column; gap: 10px; max-height: 55vh; overflow-y: auto; }
+.feed li { max-width: 85%; padding: 9px 13px; border-radius: 14px; background: #0d1218; border: 1px solid var(--line); align-self: flex-start; }
+.feed li.mine { align-self: flex-end; background: rgba(61, 220, 151, 0.1); border-color: rgba(61, 220, 151, 0.4); }
+.feed li.empty { align-self: center; color: var(--muted); background: none; border: 0; }
+.feed .who { font-weight: 700; font-size: 0.85rem; }
+.feed .body { white-space: pre-wrap; word-break: break-word; margin-top: 2px; }
+.feed .meta { font: 0.7rem var(--mono); color: var(--muted); margin-top: 4px; }
+.feed a { color: var(--accent-2); }
+.compose { display: flex; gap: 10px; align-items: flex-end; position: sticky; bottom: 0; background: var(--panel); padding-top: 8px; }
+.compose textarea { flex: 1; }
+select { font: inherit; color: var(--text); background: #0d1218; border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px; }
+.meter.weak { color: var(--bad); } .meter.okay { color: var(--warn); } .meter.strong { color: var(--accent); }
+.badge.warn { border-color: var(--warn); color: var(--warn); }
+.pairing { align-items: center; }
+#pair-status-rx { margin: 6px 0 0; }

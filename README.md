@@ -7,19 +7,23 @@
 ![Receiving two messages: the sync chirp, then the data tones](docs/demo.gif)
 
 ## Features
-- **Four modes**, measured in the simulator (40-character message, all overheads included):
+- **Forum tab:** a group chat through the air. Anyone in earshot can read and post under a nickname, with an optional group passphrase.
+- **Auto mode:** picks the fastest mode that's working, and adapts as conditions change.
+- **Five modes**, measured in the simulator (40-character message, all overheads included):
 
 | Mode | How it encodes | Payload rate | Works down to (SNR) | Use it when |
 |---|---|---|---|---|
 | **Turbo** | phase of 32 tones at once (DQPSK-OFDM) | ~405 bit/s | +2 dB | close range, quiet room |
 | **Fast** | 4 tones at once, 16 pitches each (MFSK) | ~160 bit/s | −10 dB | everyday default |
+| **Party** | like Fast, but at 8–15 kHz, above people's voices | ~160 bit/s | survives voices 18 dB louder than the signal | busy rooms |
 | **Robust** | 2 tones, longer symbols | ~45 bit/s | −13 dB | echoey rooms, distance |
 | **Quiet** | 2 tones at 17.6–19.8 kHz | ~59 bit/s | −13 dB | you don't want to hear it |
 
 - **Long messages:** split into chunks and reassembled in any order.
 - **Delivery confirmation:** the receiver chirps back a receipt listing the chunks that arrived, and the sender automatically re-sends only the missing ones.
-- **Compression:** a built-in Huffman code shrinks typical English by ~40%.
-- **Encryption:** an optional shared passphrase (AES-GCM with a PBKDF2-derived key). Anyone nearby can *hear* a message, but only someone with the passphrase can *read* it.
+- **Compression:** a built-in Huffman code with ~520 common English words as single symbols shrinks a typical sentence to 40–60% of its size.
+- **Encryption, two ways:** a shared passphrase (AES-GCM, key from PBKDF2), or **pairing**: two devices create a private key over sound (elliptic-curve Diffie–Hellman), with no passphrase needed. Anyone nearby can *hear* a message, but only the intended reader can *read* it.
+- **Security extras:** replay detection (timestamps inside the encryption), length hiding (padding), and a passphrase-strength meter with a rough time-to-crack estimate.
 - **Never shows a wrong message:** a CRC over every frame means anything that can't be verified is reported as lost.
 - **Range test:** sends 20 known messages and reports the success rate, signal quality and repairs. The results copy as a Markdown table.
 - **Pause / resume / stop** while sending, clickable links in received text, and a live spectrogram.
@@ -54,7 +58,29 @@ Each frame is protected by a Reed–Solomon code over $\mathrm{GF}(2^8)$ with ~3
 - **Huffman coding** with a fixed English model, built into both ends, so short messages need no code table. Code lengths come from the classic merge-the-two-lightest construction. Canonical codes make them reproducible, and an end-of-message symbol marks where the bits stop. Compression is skipped when it wouldn't help (e.g. emoji).
 - **AES-GCM**, with a key from PBKDF2-SHA256 (100,000 rounds) and an 8-byte random salt per message, so every message has a fresh key. A 64-bit authentication tag rejects tampering and wrong passphrases. Overhead is 16 bytes, which matters at 160 bit/s.
 
-### 5. Receipts: selective-repeat ARQ
+### 4b. Pairing: a shared key over an open channel (ECDH)
+Each device generates an elliptic-curve key pair (P-256) and plays its 65-byte **public** key. Each combines its own private key with the other's public key and gets the same shared secret, $abG$. An eavesdropper who heard $aG$ and $bG$ can't compute it without solving the elliptic-curve discrete-log problem. HKDF-SHA256 turns the secret into an AES key.
+
+The one attack left is a **man-in-the-middle**: someone in the room plays their own keys to each side. So both screens show a short **safety code** derived from both public keys (e.g. 🌵 5165), the same idea as Signal's safety numbers. Matching codes mean nobody interfered.
+
+### 4c. Replays, length and weak passphrases
+- **Replays:** every encrypted message carries its send time *inside* the encryption, so it can't be altered. A message replayed from an old recording is flagged "⚠ possible replay".
+- **Length:** encrypted contents are padded to 16-byte blocks, so small differences in length are hidden.
+- **Weak passphrases:** a passphrase is only as strong as it is unguessable. Each guess costs an attacker 100,000 PBKDF2 rounds, roughly 100,000 guesses per second on one gaming GPU. At that rate "warwick" falls in seconds, while five random words would take longer than the age of the universe. The app shows this estimate as you type.
+
+### 5. Busy rooms: what worked and what didn't
+I simulated people talking nearby: speech-shaped noise in syllable-length bursts. I then tested three defences:
+- **Party mode (worked best).** Speech energy sits mostly below ~4 kHz, so a mode at 8–15 kHz kept 100% delivery even with voices **18 dB louder** than the signal, where Fast and Robust failed completely.
+- **Per-tone background comparison (kept).** Each pitch is judged against its own background level in that frame (its 10th-percentile energy), not just against the other pitches. A loud whistle sitting on a data tone went from **0% to 100%** delivery, with no cost elsewhere.
+- **Flagging loud bursts as erasures (dropped).** It sounded right but measured worse (69% → 56%). Talking covers ~40% of symbols, so most flagged bytes were actually fine, and the decoder spent its repair budget on them. It's in the code behind a switch, off by default.
+
+### 6. Auto mode: link adaptation
+A small version of what Wi-Fi does. With delivery receipts on, after two clean first-try deliveries the sender steps up a mode (Robust → Fast → Turbo), and as soon as chunks go missing it steps down.
+
+### 7. The forum: broadcast without receipts
+With many listeners, receipts would collide, so forum posts are sent **twice**, a second apart, and duplicates are dropped by message ID. Before posting, a device waits for ~1.5 s of quiet plus a random back-off ("listen before talk", as in early radio networks), so posts rarely talk over each other.
+
+### 8. Receipts: selective-repeat ARQ
 Messages are split into 64-byte chunks, numbered in the header. The receiver replies with a bitmap of the chunks it holds, either when the last chunk arrives or when it *should* have arrived (it knows the chunk count from any header). The sender re-sends only the gaps, for up to 4 rounds. In a unit test with 25% of chunks lost and 15% of receipts lost, ≥95% of messages were delivered, in under 2.5 rounds on average.
 
 ## Benchmarks
@@ -78,6 +104,8 @@ The whole browser pipeline (microphone → AudioWorklet → Web Worker → decod
 | | | | | |
 
 ## Honest limitations
+- Pairing is one pair of devices at a time, and the key lasts only until the page is closed.
+- The forum has no identity checks: anyone can post under any nickname. The group passphrase controls who can *read* posts, not who wrote them.
 - The benchmarks are **simulations**. Real speakers and microphones vary, especially for Quiet (17.6–19.8 kHz) and Turbo (sensitive to echo).
 - It's half-duplex and one conversation at a time. Receipts need both devices' microphones.
 - Data-over-sound isn't new (e.g. the open-source ggwave library, and Chirp). This is my own implementation, built to learn and demonstrate the signal processing, coding theory and networking.

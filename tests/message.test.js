@@ -31,15 +31,15 @@ test("Huffman round trip on English, emoji and every byte value", () => {
 test("Huffman shrinks ordinary English by roughly 40%", () => {
   const b = [...enc.encode("hello, can you send me the notes from the lecture this morning please")];
   const ratio = huffmanEncode(b).length / b.length;
-  assert.ok(ratio < 0.65, `ratio ${ratio}`);
+  assert.ok(ratio < 0.5, `ratio ${ratio}`);
 });
 
 test("encryption round trip; wrong passphrase is rejected; ciphertext differs every time", async () => {
   const b = [...enc.encode("secret meeting at 9")];
   const c1 = await encrypt(b, "hunter2"), c2 = await encrypt(b, "hunter2");
   assert.notDeepEqual(c1, c2);
-  assert.equal(c1.length, b.length + 8 + 8); // 8-byte salt + 64-bit tag
-  assert.deepEqual(await decrypt(c1, "hunter2"), b);
+  assert.equal((c1.length - 16) % 16, 0);     // 8-byte salt + 64-bit tag + padded plaintext
+  assert.deepEqual((await decrypt(c1, "hunter2")).bytes, b);
   await assert.rejects(() => decrypt(c1, "wrong"));
 });
 
@@ -47,7 +47,7 @@ test("pack/unpack with compression and encryption", async () => {
   const text = "the library at three, bring the probability notes";
   const p = await pack(text, { passphrase: "warwick" });
   assert.ok(p.flags & FLAGS.COMPRESSED && p.flags & FLAGS.ENCRYPTED);
-  assert.deepEqual(await unpack(p.bytes, p.flags), { locked: true });
+  assert.equal((await unpack(p.bytes, p.flags)).locked, true);
   assert.equal((await unpack(p.bytes, p.flags, "nope")).wrongPassphrase, true);
   assert.equal((await unpack(p.bytes, p.flags, "warwick")).text, text);
 });
@@ -91,4 +91,41 @@ test("delivery with receipts recovers from lost chunks and lost receipts", async
   }
   assert.ok(delivered >= 190, `delivered ${delivered}/200`);
   assert.ok(rounds / delivered < 2.5);
+});
+
+test("word dictionary: common words become single symbols, capitals handled", async () => {
+  const { tokenize, WORDS } = await import("../src/message.js");
+  const enc = new TextEncoder();
+  const t = tokenize([...enc.encode("The cat")]);
+  assert.equal(t.length, 2 + 4); // CAP + "the" + " cat" as bytes (cat isn't in the list)
+  assert.ok(WORDS.length > 400 && new Set(WORDS).size === WORDS.length);
+  for (const s of ["The THE tHe the", "don't", "théatre the", "notes:the,the.", "tHE"]) {
+    const b = [...enc.encode(s)];
+    assert.deepEqual(huffmanDecode(huffmanEncode(b)), b, s);
+  }
+});
+
+test("pairing: both sides derive the same key and safety code; messages round-trip", async () => {
+  const { newKeyPair, pairKey } = await import("../src/message.js");
+  const A = await newKeyPair(), B = await newKeyPair(), C = await newKeyPair();
+  const ka = await pairKey(A.kp, A.pub, B.pub), kb = await pairKey(B.kp, B.pub, A.pub), kc = await pairKey(C.kp, C.pub, A.pub);
+  assert.equal(ka.code, kb.code);
+  assert.notEqual(ka.code, kc.code); // a man-in-the-middle shows a different code
+  const m = await pack("private", { key: ka.key });
+  assert.ok(m.flags & FLAGS.PAIRED);
+  assert.equal((await unpack(m.bytes, m.flags, "", kb.key)).text, "private");
+  assert.equal((await unpack(m.bytes, m.flags, "", kc.key)).locked, true);
+});
+
+test("replays are flagged; padding hides length; weak passphrases are called weak", async () => {
+  const { passphraseStrength } = await import("../src/message.js");
+  const old = await pack("old", { passphrase: "a b c d", now: Date.now() - 3600e3 });
+  assert.equal((await unpack(old.bytes, old.flags, "a b c d")).replay, true);
+  const fresh = await pack("new", { passphrase: "a b c d" });
+  assert.equal((await unpack(fresh.bytes, fresh.flags, "a b c d")).replay, false);
+  const s1 = await pack("hi", { passphrase: "p", compress: false }), s2 = await pack("hey you", { passphrase: "p", compress: false });
+  assert.equal(s1.bytes.length, s2.bytes.length); // padded to the same 16-byte block
+  assert.equal(passphraseStrength("warwick").label, "weak");
+  assert.equal(passphraseStrength("Tr0ub4dor&3").label, "weak");
+  assert.equal(passphraseStrength("correct horse battery staple fish").label, "strong");
 });

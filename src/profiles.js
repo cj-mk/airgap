@@ -27,6 +27,11 @@ export const PROFILES = {
     bands: 2, tones: 16, hops: 2, base: 1200, spacing: 25, bandGap: 150,
     toneMs: 80, guardMs: 20, chirpMs: 300, gapMs: 60, chirp: [1100, 2950],
   },
+  party: {
+    id: 4, label: "Party", scheme: "fsk",
+    bands: 4, tones: 16, hops: 2, base: 8000, spacing: 50, bandGap: 100,
+    toneMs: 40, guardMs: 10, chirpMs: 250, gapMs: 60, chirp: [7900, 14900],
+  },
   quiet: {
     id: 2, label: "Quiet", scheme: "fsk",
     bands: 2, tones: 16, hops: 2, base: 17600, spacing: 100 / 3, bandGap: 100,

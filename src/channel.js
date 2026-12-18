@@ -70,7 +70,7 @@ export function lowPass(x, cutoff, sampleRate) {
  * @param snrDb   signal-to-noise ratio of the received audio, measured over the transmission
  * @param babble  add speech-like noise bursts (band-limited, amplitude-modulated)
  */
-export function transmit(signal, sampleRate, { snrDb = 20, rt60 = 0.3, drrDb = 8, gain = 0.3, tilt = null, rateRatio = 1, babble = false, clip = 1, seed = 1, pad = 0.5 } = {}) {
+export function transmit(signal, sampleRate, { snrDb = 20, rt60 = 0.3, drrDb = 8, gain = 0.3, tilt = null, rateRatio = 1, babble = false, clip = 1, seed = 1, pad = 0.5, speechDb = null, hum = null } = {}) {
   const rng = makeRng(seed);
   let x = Float32Array.from(signal, v => Math.max(-clip, Math.min(clip, v)) * gain);
   if (rateRatio !== 1) x = resample(x, rateRatio);
@@ -91,5 +91,36 @@ export function transmit(signal, sampleRate, { snrDb = 20, rt60 = 0.3, drrDb = 8
     }
     out[i] = n + (i >= padN && i < padN + x.length ? x[i - padN] : 0);
   }
+  if (speechDb != null) {
+    const sp = speechLike(out.length, sampleRate, rng);
+    const k = (sigRms * 10 ** (speechDb / 20)) / sp.activeRms;
+    for (let i = 0; i < out.length; i++) out[i] += k * sp.x[i];
+  }
+  if (hum) for (const [f, db] of hum) {
+    const a = sigRms * 10 ** (db / 20) * Math.SQRT2;
+    for (let i = 0; i < out.length; i++) out[i] += a * Math.sin((2 * Math.PI * f * i) / sampleRate);
+  }
   return out;
+}
+
+/**
+ * People talking nearby: noise shaped like the speech spectrum (mostly 200 Hz–4 kHz, falling off
+ * above), switched on and off in syllable-length bursts (120–400 ms on, 80–600 ms off).
+ * Returns the samples and the RMS while "talking", so callers can set a speech-to-signal ratio.
+ */
+export function speechLike(n, sampleRate, rng = makeRng(9)) {
+  const x = new Float32Array(n);
+  let on = false, left = 0, env = 0, lp1 = 0, lp2 = 0, hp = 0, prev = 0, sq = 0, cnt = 0;
+  const aLp = Math.exp((-2 * Math.PI * 3000) / sampleRate), aHp = Math.exp((-2 * Math.PI * 200) / sampleRate);
+  for (let i = 0; i < n; i++) {
+    if (left-- <= 0) { on = !on; left = Math.round((on ? 0.12 + 0.28 * rng.uniform() : 0.08 + 0.52 * rng.uniform()) * sampleRate); }
+    env += ((on ? 1 : 0) - env) * 0.002;
+    const w = rng.gauss();
+    lp1 = (1 - aLp) * w + aLp * lp1;          // two low-pass stages: energy falls off above ~3 kHz
+    lp2 = (1 - aLp) * lp1 + aLp * lp2;
+    hp = aHp * (hp + lp2 - prev); prev = lp2; // remove rumble below ~200 Hz
+    x[i] = env * hp;
+    if (on) { sq += x[i] * x[i]; cnt++; }
+  }
+  return { x, activeRms: Math.sqrt(sq / Math.max(1, cnt)) || 1 };
 }

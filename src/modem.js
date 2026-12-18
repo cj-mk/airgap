@@ -15,7 +15,7 @@ import { chirp, tonePower, crc16, normalisedCorrelation, HighPass } from "./dsp.
 import { PROFILES, toneFreq, carrierFreq, digitsPerSymbol, bitsPerDigit, symbolMs } from "./profiles.js";
 
 export const MAX_BYTES = 180;
-export const FLAGS = { ACK: 1, COMPRESSED: 2, ENCRYPTED: 4, TEST: 8 };
+export const FLAGS = { ACK: 1, COMPRESSED: 2, ENCRYPTED: 4, TEST: 8, FORUM: 16, PAIR: 32, PAIRED: 64 };
 const HEADER_DATA = 6, HEADER_NSYM = 6;
 const RAMP_MS = 4;          // FSK: fade in/out of each tone (avoids clicks)
 const WINDOW_MARGIN_MS = 3; // FSK: detector ignores the edges of each tone (timing tolerance)
@@ -152,22 +152,68 @@ export function modulate(text, profileName = "fast", sampleRate = 48000, opts = 
 
 // ---------- demodulation ----------
 /**
- * FSK: for each band measure all 16 pitches (Goertzel) and take the loudest.
- * Confidence = 1 - second/loudest. `first` = symbol index (selects the hop set).
+ * Detector options (switchable so the benchmark can compare before/after).
+ * `bursts` (flag loud symbols as erasures) is OFF: measured with simulated chatter it made things
+ * WORSE (69% -> 56% delivered), because talking covers ~40% of symbols, so most flagged bytes were
+ * fine and the decoder wasted its repair budget on them. Party mode (above speech) works instead.
+ */
+export const DETECTOR = { normalise: true, bursts: false };
+
+const pct = (arr, q) => { const v = [...arr].sort((x, y) => x - y); return v[Math.min(v.length - 1, Math.floor(q * v.length))]; };
+
+/**
+ * FSK: for each band measure all 16 pitches (Goertzel) and pick the strongest. Two defences for
+ * busy rooms:
+ *  • Background comparison: each pitch is judged against ITS OWN background level in this frame
+ *    (its 10th-percentile energy across symbols), so steady noise that is loud at some pitches —
+ *    a hum, a fan, the spectrum of chatter — stops looking like data.
+ *  • Burst flags: a symbol far louder than the frame's typical symbol (a word, a laugh, a cough)
+ *    gets its digits marked low-confidence, so error correction treats them as erasures.
+ * Confidence = 1 - second/best score.
  */
 function readFsk(x, start, first, count, p, sampleRate) {
-  const T = timing(p, sampleRate);
+  const T = timing(p, sampleRate), H = p.hops ?? 1;
+  const E = [], total = [];
+  for (let s = 0; s < count; s++) {
+    const at = start + (first + s) * T.symbol + T.margin, len = T.tone - 2 * T.margin;
+    const row = [];
+    let tot = 0;
+    for (let b = 0; b < p.bands; b++) {
+      const e = Array.from({ length: p.tones }, (_, t) => tonePower(x, at, len, toneFreq(p, b, t, first + s), sampleRate));
+      tot += e.reduce((a, v) => a + v, 0);
+      row.push(e);
+    }
+    E.push(row);
+    total.push(tot);
+  }
+  // Background per (hop set, band, pitch). Needs enough symbols to estimate; the short header uses raw scores.
+  const floor = new Map();
+  const sig = pct(E.map(r => Math.max(...r.flat())), 0.5) || 1e-20;
+  if (DETECTOR.normalise) {
+    for (let h = 0; h < H; h++) {
+      const idx = [...Array(count).keys()].filter(s => (first + s) % H === h);
+      if (idx.length < 8) continue;
+      for (let b = 0; b < p.bands; b++)
+        for (let t = 0; t < p.tones; t++)
+          floor.set(`${h}:${b}:${t}`, Math.min(pct(idx.map(s => E[s][b][t]), 0.1), 0.05 * sig)); // cap: a heavily used pitch mustn't hide itself
+    }
+  }
+  const medTotal = pct(total, 0.5) || 1e-20;
   const digits = [], conf = [];
   let signal = 0, noise = 0;
   for (let s = 0; s < count; s++) {
-    const at = start + (first + s) * T.symbol + T.margin, len = T.tone - 2 * T.margin;
+    const burst = DETECTOR.bursts && total[s] > 4 * medTotal;
     for (let b = 0; b < p.bands; b++) {
-      const e = Array.from({ length: p.tones }, (_, t) => tonePower(x, at, len, toneFreq(p, b, t, first + s), sampleRate));
+      const e = E[s][b];
+      const score = e.map((v, t) => {
+        const f = floor.get(`${(first + s) % H}:${b}:${t}`);
+        return f === undefined ? v : v / (f + 1e-3 * sig);
+      });
       let best = 0, second = -1;
-      for (let t = 1; t < p.tones; t++) if (e[t] > e[best]) best = t;
-      for (let t = 0; t < p.tones; t++) if (t !== best && (second < 0 || e[t] > e[second])) second = t;
+      for (let t = 1; t < p.tones; t++) if (score[t] > score[best]) best = t;
+      for (let t = 0; t < p.tones; t++) if (t !== best && (second < 0 || score[t] > score[second])) second = t;
       digits.push(best);
-      conf.push(e[best] > 0 ? 1 - e[second] / e[best] : 0);
+      conf.push((score[best] > 0 ? 1 - score[second] / score[best] : 0) * (burst ? 0.15 : 1));
       signal += e[best];
       noise += (e.reduce((a, v) => a + v, 0) - e[best]) / (p.tones - 1);
     }
@@ -201,8 +247,12 @@ function readDpsk(x, start, first, count, p, sampleRate) {
   const digits = [], conf = [];
   let prev = carrierPhasors(x, start, first - 1, p, sampleRate);
   let errSq = 0, mag = 0;
+  const all = [];
+  for (let s = 0; s < count; s++) all.push(carrierPhasors(x, start, first + s, p, sampleRate));
+  const power = all.map(c => c.reduce((a, [r, i]) => a + r * r + i * i, 0));
+  const medPower = pct(power, 0.5) || 1e-20;
   for (let s = 0; s < count; s++) {
-    const cur = carrierPhasors(x, start, first + s, p, sampleRate);
+    const cur = all[s], burst = DETECTOR.bursts && power[s] > 4 * medPower;
     for (let k = 0; k < p.carriers; k++) {
       const [a, b] = cur[k], [c, d] = prev[k];
       const zr = a * c + b * d, zi = b * c - a * d;
@@ -211,7 +261,7 @@ function readDpsk(x, start, first, count, p, sampleRate) {
       const dif = ang - (q * Math.PI) / 2;
       const e = Math.abs(Math.atan2(Math.sin(dif), Math.cos(dif))); // distance to the nearest quarter turn
       digits.push(UNGRAY[q]);
-      conf.push(Math.max(0, 1 - e / (Math.PI / 4)));
+      conf.push(Math.max(0, 1 - e / (Math.PI / 4)) * (burst ? 0.15 : 1));
       errSq += e * e; mag++;
     }
     prev = cur;
