@@ -11,13 +11,23 @@ import { encodeWav } from "./wav.js";
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-let ctx = null;
+// Two separate AudioContexts: one plays, one listens. Browsers can pause or re-route audio behind
+// the scenes (the microphone switching on, headphones connecting, Safari's "interrupted" state); with
+// separate contexts a hiccup on one side can't freeze the other, and each side checks itself.
+let playCtx = null, capCtx = null;
 
-/** One shared AudioContext, created/resumed inside a click (browsers require a user gesture). */
-async function audio() {
-  ctx ??= new AudioContext();
-  if (ctx.state === "suspended") await ctx.resume();
-  return ctx;
+/** Try to get a context running again, whatever state it's in ("suspended", "interrupted"…). */
+async function wake(c) {
+  if (c && c.state !== "running" && c.state !== "closed") { try { await c.resume(); } catch {} }
+  return c?.state === "running";
+}
+
+/** The playback context, created on first use (inside a click) or rebuilt when `fresh`. */
+async function playbackContext(fresh = false) {
+  if (fresh && playCtx) { try { await playCtx.close(); } catch {} playCtx = null; }
+  if (!playCtx || playCtx.state === "closed") playCtx = new AudioContext();
+  await wake(playCtx);
+  return playCtx;
 }
 const mode = () => document.querySelector('input[name="mode"]:checked').value;
 const randomId = () => 1 + Math.floor(Math.random() * 254);
@@ -34,39 +44,76 @@ $("tab-receive").onclick = () => selectTab("receive");
 if (!matchMedia("(pointer: coarse)").matches) selectTab("receive"); // phones send, laptops receive
 
 // ============================ microphone listener ============================
-// One shared listener: used by the Receive tab, and by the sender while waiting for a receipt.
+// One shared listener (Receive tab + the sender while it waits for a receipt), with a watchdog:
+// if no audio arrives for 1.5 s it wakes the context; after 3 s it rebuilds the whole pipeline.
 const listener = {
-  active: false, users: new Set(),
+  active: false, users: new Set(), lastChunk: 0, starting: null, restarting: false,
   async start(user) {
     this.users.add(user);
     if (this.active) return;
-    const ac = await audio();
+    this.starting ??= this.build().finally(() => (this.starting = null));
+    return this.starting;
+  },
+  async build() {
+    capCtx = new AudioContext();
+    await wake(capCtx);
     // Turn OFF voice processing: echo cancellation and noise suppression would delete our tones.
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
-    const src = ac.createMediaStreamSource(this.stream);
-    await ac.audioWorklet.addModule(new URL("./capture-worklet.js", import.meta.url));
-    this.node = new AudioWorkletNode(ac, "airgap-capture");
+    const src = capCtx.createMediaStreamSource(this.stream);
+    await capCtx.audioWorklet.addModule(new URL("./capture-worklet.js", import.meta.url));
+    this.node = new AudioWorkletNode(capCtx, "airgap-capture");
     this.worker = new Worker(new URL("./rx-worker.js", import.meta.url), { type: "module" });
-    const profiles = Object.keys(PROFILES).filter(k => 2.1 * maxFreq(PROFILES[k]) < ac.sampleRate);
-    this.worker.postMessage({ type: "init", sampleRate: ac.sampleRate, profiles });
-    this.node.port.onmessage = ({ data }) => this.worker.postMessage({ type: "audio", samples: data }, [data.buffer]);
-    this.worker.onmessage = ({ data }) => (data.type === "frame" ? onFrame(data.frame) : onDetect(data));
-    const mute = ac.createGain();
+    const profiles = Object.keys(PROFILES).filter(k => 2.1 * maxFreq(PROFILES[k]) < capCtx.sampleRate);
+    this.worker.postMessage({ type: "init", sampleRate: capCtx.sampleRate, profiles });
+    this.node.port.onmessage = ({ data }) => {
+      this.lastChunk = performance.now();
+      this.worker.postMessage({ type: "audio", samples: data }, [data.buffer]);
+    };
+    this.worker.onmessage = ({ data }) => (data.type === "frame" ? onFrame(data.frame) : data.type === "detect" ? onDetect(data) : null);
+    const mute = capCtx.createGain();
     mute.gain.value = 0;
-    src.connect(this.node).connect(mute).connect(ac.destination); // keeps the worklet running, silently
-    this.analyser = ac.createAnalyser();
+    src.connect(this.node).connect(mute).connect(capCtx.destination); // keeps the worklet running, silently
+    this.analyser = capCtx.createAnalyser();
     this.analyser.fftSize = 2048;
     this.analyser.smoothingTimeConstant = 0;
     src.connect(this.analyser);
+    capCtx.onstatechange = () => { if (this.active && capCtx.state !== "running") wake(capCtx); };
+    for (const t of this.stream.getAudioTracks()) t.onended = () => this.active && this.restart("the microphone disconnected");
+    this.lastChunk = performance.now();
+    this.watchdog = setInterval(() => this.check(), 500);
     this.active = true;
+  },
+  check() {
+    const idle = performance.now() - this.lastChunk;
+    if (idle > 1500) wake(capCtx);
+    if (idle > 3000 && !this.restarting) this.restart("no audio was arriving");
+  },
+  async restart(why) {
+    this.restarting = true;
+    this.teardown();
+    try {
+      this.starting = this.build();
+      await this.starting;
+      onListenerRestart(why);
+    } catch (e) {
+      onListenerRestart(why, e);
+    } finally {
+      this.starting = null;
+      this.restarting = false;
+    }
+  },
+  teardown() {
+    clearInterval(this.watchdog);
+    this.active = false;
+    try { this.stream?.getTracks().forEach(t => { t.onended = null; t.stop(); }); } catch {}
+    try { this.node?.disconnect(); } catch {}
+    try { this.worker?.terminate(); } catch {}
+    try { capCtx?.close(); } catch {}
   },
   stop(user) {
     this.users.delete(user);
     if (!this.active || this.users.size) return;
-    this.stream.getTracks().forEach(t => t.stop());
-    this.node.disconnect();
-    this.worker.terminate();
-    this.active = false;
+    this.teardown();
   },
 };
 
@@ -78,23 +125,43 @@ class Transmission {
     this.source = null;
     this.resumeWaiters = [];
   }
-  /** Play a buffer; if paused part-way, wait and replay it from the start (a half-played frame is useless). */
+  /**
+   * Play a buffer; if paused part-way, wait and replay it from the start (a half-played frame is
+   * useless). Checks that playback is really advancing; if the browser has silently stalled the
+   * audio output, it rebuilds the audio context and tries again.
+   */
   async play(samples) {
-    const ac = await audio();
+    let rebuilds = 0;
     for (;;) {
       if (this.stopped) throw new Error("stopped");
       if (this.paused) await new Promise(r => this.resumeWaiters.push(r));
       if (this.stopped) throw new Error("stopped");
+      const ac = await playbackContext(rebuilds > 0);
+      if (ac.state !== "running") throw new Error("the browser is blocking sound. Tap the page, check the volume and silent switch, then try again");
       const buf = ac.createBuffer(1, samples.length, ac.sampleRate);
       buf.copyToChannel(samples, 0);
       const src = ac.createBufferSource();
       src.buffer = buf;
       src.connect(ac.destination);
       this.source = src;
-      const done = new Promise(r => (src.onended = r));
+      let finished = false;
+      const done = new Promise(r => (src.onended = () => { finished = true; r(); }));
       src.start();
-      await done;
+      // Watchdog for the whole playback: the audio clock must keep moving. If it freezes for half
+      // a second (the browser silently paused or re-routed the output), rebuild and replay.
+      let last = ac.currentTime, lastMove = performance.now(), stalled = false;
+      while (!finished) {
+        await Promise.race([done, sleep(200)]);
+        if (finished) break;
+        if (ac.currentTime > last + 0.05) { last = ac.currentTime; lastMove = performance.now(); }
+        else if (performance.now() - lastMove > 500) { stalled = true; break; }
+      }
       this.source = null;
+      if (stalled) {
+        try { src.onended = null; src.stop(); } catch {}
+        if (++rebuilds > 2) throw new Error("audio output keeps stalling. Try reloading the page");
+        continue;
+      }
       if (!this.paused && !this.stopped) return; // finished normally
     }
   }
@@ -148,7 +215,7 @@ document.querySelectorAll('input[name="mode"]').forEach(r => (r.onchange = updat
 updateSize();
 
 $("btn-send").onclick = async () => {
-  const ac = await audio();
+  const ac = await playbackContext();
   const profile = mode(), confirm = $("confirm").checked, volume = +$("volume").value;
   const { bytes, flags } = await pack($("message").value, { passphrase: $("pass-send").value });
   const parts = chunk(bytes), msgId = randomId(), total = parts.length;
@@ -216,7 +283,7 @@ $("btn-wav").onclick = async () => {
 
 // ============================ range test (sender) ============================
 $("btn-range").onclick = async () => {
-  const ac = await audio();
+  const ac = await playbackContext();
   const profile = mode(), run = randomId(), volume = +$("volume").value;
   tx = new Transmission();
   setSending(true);
@@ -264,8 +331,21 @@ $("btn-listen").onclick = async () => {
   }
 };
 
+/** Called when the watchdog had to rebuild the microphone pipeline. */
+function onListenerRestart(why, err) {
+  if (!receiving) return;
+  if (err) {
+    $("rx-status").textContent = `Microphone lost (${why}) and couldn't restart: ${err.message}. Click Stop, then Start listening.`;
+    $("rx-status").className = "status bad";
+    return;
+  }
+  $("rx-status").textContent = `Microphone reconnected (${why})`;
+  $("rx-status").className = "status busy";
+  setTimeout(() => receiving && idleStatus(), 2500);
+}
+
 function idleStatus() {
-  $("rx-status").textContent = `Listening · ${(ctx.sampleRate / 1000).toFixed(1)} kHz`;
+  $("rx-status").textContent = `Listening · ${(capCtx.sampleRate / 1000).toFixed(1)} kHz`;
   $("rx-status").className = "status live";
 }
 
@@ -282,7 +362,9 @@ function onDetect({ profile, header, etaMs }) {
   }
 }
 
+let frameCount = 0;
 function onFrame(f) {
+  frameCount++;
   if (f.ok && f.header.flags & FLAGS.ACK) {
     const ack = parseAck(f.data);
     ackWaiters.get(ack.msgId)?.(ack);
@@ -318,7 +400,7 @@ async function sendReceipt(msgId) {
   const st = reasm.status(msgId), profile = msgProfile.get(msgId);
   if (!st || !profile) return;
   receiptLog.push({ msgId, have: st.have.slice() });
-  const ac = await audio();
+  const ac = await playbackContext();
   const t = new Transmission();
   await t.play(modulateFrame(ackPayload(msgId, st.total, st.have), profile, ac.sampleRate, { flags: FLAGS.ACK, msgId, seq: 0, total: 1 }, { volume: 0.9, lead: 0.05 })).catch(() => {});
 }
@@ -467,7 +549,7 @@ function drawSpectrogram() {
   c.height = c.clientHeight * dpr;
   const an = listener.analyser;
   const bins = new Uint8Array(an.frequencyBinCount), wave = new Float32Array(an.fftSize);
-  const nyq = ctx.sampleRate / 2, maxF = Math.min(20000, nyq);
+  const nyq = capCtx.sampleRate / 2, maxF = Math.min(20000, nyq);
   $("scope-max").textContent = `${(maxF / 1000).toFixed(0)} kHz`;
   const row = g.createImageData(c.width, 1);
   const frame = () => {
@@ -498,4 +580,4 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
 
-window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, linkify };
+window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, linkify, listener, contexts: () => ({ playCtx, capCtx }), frames: () => frameCount };
