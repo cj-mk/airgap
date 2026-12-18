@@ -8,11 +8,12 @@
 
 ## Features
 - **Forum tab:** a group chat through the air. Anyone in earshot can read and post under a nickname, with an optional group passphrase.
-- **Auto mode:** picks the fastest mode that's working, and adapts as conditions change.
+- **Auto mode** (the default): picks the fastest mode that's working, climbing Robust → Fast → Turbo → Ultra and dropping back when chunks go missing. You can also pick a mode yourself on a reliable-to-fast slider.
 - **Five modes**, measured in the simulator (40-character message, all overheads included):
 
 | Mode | How it encodes | Payload rate | Works down to (SNR) | Use it when |
 |---|---|---|---|---|
+| **Ultra** | phase of 128 tones at once, 1.8–5 kHz | ~1,800 bit/s (120 chars in 0.53 s) | close range only | phones side by side |
 | **Turbo** | phase of 32 tones at once (DQPSK-OFDM) | ~405 bit/s | +2 dB | close range, quiet room |
 | **Fast** | 4 tones at once, 16 pitches each (MFSK) | ~160 bit/s | −10 dB | everyday default |
 | **Party** | like Fast, but at 8–15 kHz, above people's voices | ~160 bit/s | survives voices 18 dB louder than the signal | busy rooms |
@@ -49,7 +50,9 @@ Rooms keep a tone ringing for hundreds of milliseconds, so even and odd symbols 
 ### 2b. Turbo: differential QPSK on OFDM
 Turbo plays **32 tones at once**, spaced exactly $1/T$ apart ($T$ = 40 ms, 25 Hz spacing). The data is in how each tone's **phase** changes from one symbol to the next: $0, \tfrac{\pi}{2}, \pi, \tfrac{3\pi}{2}$, Gray-coded, 2 bits per tone. The receiver takes each tone's complex amplitude $X_k^{(s)}$ (a single-bin DFT) and reads the angle of $X_k^{(s)}\,\overline{X_k^{(s-1)}}$. Because it's *differential*, the receiver never needs the absolute phase, which the speaker, the air and the room all scramble. Each symbol is preceded by a 10 ms **cyclic prefix** (a copy of its own tail) that absorbs short echoes and timing error.
 
-The catch, and the reason four modes exist: Turbo spreads its power across 32 tones and needs to resolve 90° phase steps, so it needs roughly **12 dB more signal** than Fast. That's the classic power-vs-bandwidth efficiency trade-off.
+**Ultra** uses the same method over 4× the bandwidth: 128 tones from 1.8 to 5 kHz, a range ordinary phone speakers and laptop mics handle well. I simulated three designs: 96 tones at 25 Hz spacing, 64 tones with shorter 20 ms symbols, and 128 tones at 25 Hz. The 64-tone design was 8% faster but failed at low SNR, so Ultra uses 128 tones. That's ~2.7× Turbo's speed on a 120-character message. The next steps would be 8-phase encoding (+50% per tone, at the cost of a cleaner signal), pilot tones to undo room echo, and a shorter sync chirp, since fixed overhead dominates short messages.
+
+The catch, and the reason several modes exist: Turbo spreads its power across 32 tones and needs to resolve 90° phase steps, so it needs roughly **12 dB more signal** than Fast. That's the classic power-vs-bandwidth efficiency trade-off.
 
 ### 3. Error correction: Reed–Solomon with erasures
 Each frame is protected by a Reed–Solomon code over $\mathrm{GF}(2^8)$ with ~30% parity, implemented from scratch: syndromes, **Berlekamp–Massey**, **Chien search** and **Forney**. It repairs any damage with $2\cdot\text{errors} + \text{erasures} \le n_\text{sym}$. The demodulator knows which digits it was unsure about (a weak winning tone, or a phase near a decision boundary), so on a failed decode it marks the least-confident bytes as **erasures** and retries, which **doubles** what can be repaired. It never erases all the parity, and a result is accepted only if the CRC agrees.
@@ -136,3 +139,16 @@ npm run bench                   # regenerate docs/benchmark.json and .svg (~10 m
 
 ## Built with AI assistance
 I built this with Claude Code. I directed the design (chirp sync, MFSK with frequency hopping, DQPSK-OFDM, Reed–Solomon with erasures, Huffman, AES-GCM, selective-repeat receipts), reviewed the results, and test it on my own phone and laptop.
+
+## Photos 📷
+
+Pick a photo on the Send tab and AirGap turns it into a small JPEG thumbnail. It tries 192 px down to 72 px, and JPEG quality 0.7 down to 0.3, until the file fits in about 2.4 KB. Then it sends the thumbnail the same way as text: split into chunks, repaired, re-sent if pieces are lost, and optionally encrypted. The receiver shows the picture in its inbox with a Save link. A 160×106 photo takes about 10 s in Ultra. In Fast it takes nearly 2 minutes, because sound really is a narrow pipe.
+
+## Chunk size per mode
+
+Every chunk pays a fixed cost: a sync chirp and a 12-byte protected header. In fast modes that cost dominates, so each mode gets its own chunk size: Robust/Quiet 48 B, Fast/Party 64 B, Turbo 128 B, Ultra 180 B. 180 B is close to the 255-byte limit of a single Reed–Solomon codeword once parity is added. Slow modes keep small chunks so that a lost chunk is cheap to re-send.
+
+| 2.4 KB in… | 64-byte chunks | per-mode chunks |
+|---|---|---|
+| Turbo | 43 s | 32 s |
+| Ultra | 22 s | 11.5 s |

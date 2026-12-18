@@ -15,7 +15,7 @@ import { chirp, tonePower, crc16, normalisedCorrelation, HighPass } from "./dsp.
 import { PROFILES, toneFreq, carrierFreq, digitsPerSymbol, bitsPerDigit, symbolMs } from "./profiles.js";
 
 export const MAX_BYTES = 180;
-export const FLAGS = { ACK: 1, COMPRESSED: 2, ENCRYPTED: 4, TEST: 8, FORUM: 16, PAIR: 32, PAIRED: 64 };
+export const FLAGS = { ACK: 1, COMPRESSED: 2, ENCRYPTED: 4, TEST: 8, FORUM: 16, PAIR: 32, PAIRED: 64, IMAGE: 128 };
 const HEADER_DATA = 6, HEADER_NSYM = 6;
 const RAMP_MS = 4;          // FSK: fade in/out of each tone (avoids clicks)
 const WINDOW_MARGIN_MS = 3; // FSK: detector ignores the edges of each tone (timing tolerance)

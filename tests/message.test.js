@@ -129,3 +129,16 @@ test("replays are flagged; padding hides length; weak passphrases are called wea
   assert.equal(passphraseStrength("Tr0ub4dor&3").label, "weak");
   assert.equal(passphraseStrength("correct horse battery staple fish").label, "strong");
 });
+
+test("photos: packed without text compression, unpacked as bytes, encryption works too", async () => {
+  const jpeg = [0xff, 0xd8, ...Array.from({ length: 900 }, (_, i) => (i * 37) & 255), 0xff, 0xd9];
+  const p = await pack("", { image: jpeg, passphrase: "otter lamp" });
+  assert.ok(p.flags & FLAGS.IMAGE && !(p.flags & FLAGS.COMPRESSED));
+  const r = await unpack(p.bytes, p.flags, "otter lamp");
+  assert.deepEqual(r.image, jpeg);
+});
+
+test("bigger chunks for faster modes, never above the 180-byte frame limit", async () => {
+  const { chunkSize } = await import("../src/message.js");
+  assert.ok(chunkSize("ultra") > chunkSize("fast") && chunkSize("ultra") <= 180 && chunkSize("robust") <= 64);
+});

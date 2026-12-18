@@ -42,6 +42,14 @@ export const PROFILES = {
     carriers: 32, base: 2000, spacing: 25, toneMs: 40, cpMs: 10,
     chirpMs: 250, gapMs: 40, chirp: [1800, 3600],
   },
+  ultra: {
+    // Turbo's method over 4× the bandwidth: 128 tones from 1.8 to 5 kHz. Each tone gets less power,
+    // so it needs a close, quiet setup (phones side by side). Chosen over a 64-tone/20 ms design
+    // that was 8% faster but failed at lower SNR.
+    id: 5, label: "Ultra", scheme: "dpsk",
+    carriers: 128, base: 1800, spacing: 25, toneMs: 40, cpMs: 10,
+    chirpMs: 150, gapMs: 30, chirp: [1700, 5100],
+  },
 };
 
 /** Digits per symbol and bits per digit (FSK: one 4-bit digit per band; DPSK: one 2-bit digit per carrier). */

@@ -28,16 +28,22 @@
     <section id="send" role="tabpanel" aria-labelledby="tab-send">
       <label for="message" class="label">Message</label>
       <textarea id="message" rows="4" placeholder="Type a message…">Hello from my phone! This travelled through the air as sound. https://github.com/cj-mk/airgap</textarea>
+      <div class="row photo-row">
+        <label class="button-like small" for="photo">📷 Photo</label>
+        <input type="file" id="photo" accept="image/*" hidden />
+        <img id="photo-preview" alt="Photo to send" hidden />
+        <span id="photo-info" class="hint"></span>
+        <button id="photo-clear" class="small" hidden aria-label="Remove photo">✕</button>
+      </div>
       <div class="row between"><span id="size" class="hint"></span><span id="duration" class="hint"></span></div>
 
       <div class="label">Mode</div>
-      <div class="modes" role="radiogroup" aria-label="Mode">
-        <label class="mode"><input type="radio" name="mode" value="auto" checked /><span><strong>Auto</strong><small>picks the fastest mode that's working for you (uses delivery confirmation)</small></span></label>
-        <label class="mode"><input type="radio" name="mode" value="fast" /><span><strong>Fast</strong><small>good default · audible chirps</small></span></label>
-        <label class="mode"><input type="radio" name="mode" value="party" /><span><strong>Party</strong><small>high-pitched, above people's voices · for busy rooms</small></span></label>
-        <label class="mode"><input type="radio" name="mode" value="turbo" /><span><strong>Turbo</strong><small>~3× faster · phase-encoded · close range, quiet room</small></span></label>
-        <label class="mode"><input type="radio" name="mode" value="robust" /><span><strong>Robust</strong><small>slow · survives echoey rooms and distance</small></span></label>
-        <label class="mode"><input type="radio" name="mode" value="quiet" /><span><strong>Quiet</strong><small>near-ultrasonic, barely audible · needs a good speaker</small></span></label>
+      <label class="switch"><input type="checkbox" id="auto" checked /><span><strong>Auto</strong> · picks the fastest mode that's working (recommended)</span></label>
+      <div class="slider-wrap">
+        <input type="range" id="mode-slider" min="0" max="5" step="1" value="3" aria-label="Mode, from most reliable to fastest" />
+        <div class="ticks" aria-hidden="true"><span>Robust</span><span>Quiet</span><span>Party</span><span>Fast</span><span>Turbo</span><span>Ultra</span></div>
+        <div class="ticks-axis" aria-hidden="true"><span>← more reliable</span><span>faster →</span></div>
+        <p id="mode-desc" class="hint"></p>
       </div>
 
       <details class="options">

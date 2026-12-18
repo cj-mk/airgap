@@ -125,3 +125,18 @@ select { font: inherit; color: var(--text); background: #0d1218; border: 1px sol
 .badge.warn { border-color: var(--warn); color: var(--warn); }
 .pairing { align-items: center; }
 #pair-status-rx { margin: 6px 0 0; }
+
+/* ---- mode picker ---- */
+.switch { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
+.switch:has(input:checked) { border-color: var(--accent); background: rgba(61, 220, 151, 0.06); }
+.switch input { accent-color: var(--accent); width: 18px; height: 18px; }
+.slider-wrap { margin-top: 12px; }
+.slider-wrap input[type="range"]:disabled { opacity: 0.45; }
+.ticks { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
+.ticks-axis { display: flex; justify-content: space-between; font: 0.68rem var(--mono); color: #5b6675; margin-top: 2px; }
+#mode-desc { margin: 8px 0 0; min-height: 1.4em; }
+.photo-row { margin-top: 10px; align-items: center; }
+.button-like.small, button.small { padding: 6px 12px; font-size: 0.85rem; }
+#photo-preview { height: 48px; border-radius: 6px; border: 1px solid var(--line); }
+.received-photo { display: block; max-width: 100%; width: 260px; image-rendering: auto; border-radius: 8px; border: 1px solid var(--line); }
+.inbox .meta a { color: var(--accent-2); }

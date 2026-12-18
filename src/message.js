@@ -4,7 +4,14 @@ import { FLAGS } from "./modem.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
 export const CHUNK_BYTES = 64;
-export const MAX_CHUNKS = 40;
+export const MAX_PACKED_BYTES = 8000;
+/**
+ * Bytes per chunk for each mode. Every chunk pays a fixed cost (sync chirp + header), so fast modes
+ * use bigger chunks (up to 180 bytes, the most one Reed–Solomon codeword can protect here); slow
+ * modes keep chunks small so a lost chunk is cheap to re-send.
+ */
+export const CHUNK_FOR = { robust: 48, quiet: 48, party: 64, fast: 64, turbo: 128, ultra: 180 };
+export const chunkSize = profile => CHUNK_FOR[profile] ?? CHUNK_BYTES;
 
 // ---------------------------------------------------------------------------------------------
 // Compression: Huffman coding with a FIXED English model, built into both ends (so short messages
@@ -237,16 +244,16 @@ export function passphraseStrength(p) {
 // ---------------------------------------------------------------------------------------------
 // Packing: text -> bytes + flags, and back.
 // ---------------------------------------------------------------------------------------------
-export async function pack(text, { passphrase = "", key = null, compress = true, test = false, now } = {}) {
-  let bytes = [...enc.encode(text)], flags = test ? FLAGS.TEST : 0;
+export async function pack(text, { passphrase = "", key = null, compress = true, test = false, now, image = null } = {}) {
+  let bytes = image ? [...image] : [...enc.encode(text)], flags = (test ? FLAGS.TEST : 0) | (image ? FLAGS.IMAGE : 0);
   if (bytes.length === 0) throw new RangeError("empty message");
-  if (compress) {
+  if (compress && !image) { // photos are already compressed (JPEG)
     const c = huffmanEncode(bytes);
     if (c.length < bytes.length) { bytes = c; flags |= FLAGS.COMPRESSED; }
   }
   if (key) { bytes = await aesEncrypt(key, seal(bytes, now)); flags |= FLAGS.ENCRYPTED | FLAGS.PAIRED; }
   else if (passphrase) { bytes = await encrypt(bytes, passphrase, now); flags |= FLAGS.ENCRYPTED; }
-  if (bytes.length > CHUNK_BYTES * MAX_CHUNKS) throw new RangeError("message too long");
+  if (bytes.length > MAX_PACKED_BYTES) throw new RangeError("message too long");
   return { bytes, flags };
 }
 
@@ -259,6 +266,8 @@ export async function unpack(bytes, flags, passphrase = "", key = null, now = Da
     try { ({ bytes, sentAt } = paired ? unseal(await aesDecrypt(key, bytes)) : await decrypt(bytes, passphrase)); }
     catch { return { locked: true, paired, wrongPassphrase: !paired }; }
   }
+  const ageSec0 = sentAt == null ? null : (now - sentAt) / 1000;
+  if (flags & FLAGS.IMAGE) return { image: bytes, encrypted: !!(flags & FLAGS.ENCRYPTED), paired: !!(flags & FLAGS.PAIRED), ageSec: ageSec0, replay: ageSec0 != null && (ageSec0 > 600 || ageSec0 < -120) };
   if (flags & FLAGS.COMPRESSED) bytes = huffmanDecode(bytes);
   // Replay check: an encrypted message stamped long ago (or in the future) is suspicious.
   const ageSec = sentAt == null ? null : (now - sentAt) / 1000;

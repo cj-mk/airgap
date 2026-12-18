@@ -68,7 +68,7 @@ test("header fields (flags, message id, chunk number) survive the trip", () => {
 for (const name of Object.keys(PROFILES)) {
   test(`${name}: round trip through a realistic room, with emoji and accents`, () => {
     const msg = `${name} test — café ☕ 123`;
-    const room = name === "turbo" ? { snrDb: 20, rt60: 0.3, drrDb: 10, seed: 7 } : { snrDb: 10, rt60: 0.4, drrDb: 4, seed: 7 }; // turbo = close range
+    const room = PROFILES[name].scheme === "dpsk" ? { snrDb: 20, rt60: 0.3, drrDb: 10, seed: 7 } : { snrDb: 10, rt60: 0.4, drrDb: 4, seed: 7 }; // turbo = close range
     const m = receive(transmit(modulate(msg, name, 48000), 48000, room), 48000);
     assert.equal(m.length, 1);
     assert.equal(m[0].ok, true, m[0].reason);

@@ -5,10 +5,10 @@
 //            sending receipts back, and tallying range tests.
 import { modulateFrame, frameSamples, FLAGS } from "./modem.js";
 import { PROFILES, maxFreq } from "./profiles.js";
-import { pack, unpack, chunk, Reassembler, ackPayload, parseAck, deliver, CHUNK_BYTES, testText, RANGE_COUNT, newKeyPair, pairKey, passphraseStrength } from "./message.js";
+import { pack, unpack, chunk, Reassembler, ackPayload, parseAck, deliver, CHUNK_BYTES, chunkSize, testText, RANGE_COUNT, newKeyPair, pairKey, passphraseStrength } from "./message.js";
 import { encodeWav } from "./wav.js";
 
-export const VERSION = "2.6";
+export const VERSION = "2.8";
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -58,12 +58,21 @@ function askForTap(text, onTap = () => {}) {
     };
   });
 }
-const mode = () => document.querySelector('input[name="mode"]:checked').value;
+const ORDER = ["robust", "quiet", "party", "fast", "turbo", "ultra"];
+const MODE_DESC = {
+  robust: "Robust: slowest, most reliable. Echoey rooms and distance.",
+  quiet: "Quiet: near-silent (17.6–19.8 kHz). Needs a good speaker.",
+  party: "Party: above people's voices. For busy rooms.",
+  fast: "Fast: the everyday default.",
+  turbo: "Turbo: ~3× Fast, using the phase of 32 tones. Close range, quiet room.",
+  ultra: "Ultra: ~9× Fast, with 128 tones at once. Phones side by side, quiet room.",
+};
+const mode = () => ($("auto").checked ? "auto" : ORDER[+$("mode-slider").value]);
 
 // ---------- Auto mode: link adaptation ----------
 // A simple version of what Wi-Fi does: climb to a faster mode after two clean first-try
 // deliveries, drop to a sturdier one as soon as chunks go missing.
-const LADDER = ["robust", "fast", "turbo"];
+const LADDER = ["robust", "fast", "turbo", "ultra"];
 const auto = {
   current: (() => { try { return localStorage.getItem("airgap-auto") || "fast"; } catch { return "fast"; } })(),
   streak: 0,
@@ -250,17 +259,18 @@ $("btn-stop").onclick = () => {
 // ============================ send ============================
 let packed = null; // cache of the last pack() for the size display
 let pairing = null; // { key, code } after a successful pairing
-const sendOpts = () => ($("use-pair").checked && pairing ? { key: pairing.key } : { passphrase: $("pass-send").value });
+let photo = null; // bytes of an attached photo thumbnail (JPEG)
+const sendOpts = () => ({ ...($("use-pair").checked && pairing ? { key: pairing.key } : { passphrase: $("pass-send").value }), ...(photo ? { image: photo } : {}) });
 
 async function updateSize() {
   const text = $("message").value;
-  if (!text) { $("size").textContent = ""; $("duration").textContent = ""; $("btn-send").disabled = $("btn-wav").disabled = true; return; }
+  if (!text && !photo) { $("size").textContent = ""; $("duration").textContent = ""; $("btn-send").disabled = $("btn-wav").disabled = true; return; }
   try {
     const p = await pack(text, sendOpts());
     packed = { text, pass: $("pass-send").value, ...p };
-    const raw = enc.encode(text).length, parts = chunk(p.bytes);
+    const raw = photo ? photo.length : enc.encode(text).length, parts = chunk(p.bytes, chunkSize(effectiveMode()));
     const ms = parts.reduce((s, c) => s + frameSamples(PROFILES[effectiveMode()], 48000, c.length) / 48, 0) + 80 * parts.length;
-    const notes = [p.flags & FLAGS.COMPRESSED ? `${p.flags & FLAGS.ENCRYPTED ? `compressed from ${raw} bytes` : `compressed ${raw}→${p.bytes.length} bytes`}` : `${raw} bytes`, p.flags & FLAGS.ENCRYPTED ? (p.flags & FLAGS.PAIRED ? "🔑 encrypted to paired device" : "🔒 encrypted") : null, `${parts.length} chunk${parts.length > 1 ? "s" : ""}`];
+    const notes = [photo ? `📷 photo, ${(photo.length / 1024).toFixed(1)} KB` : p.flags & FLAGS.COMPRESSED ? `${p.flags & FLAGS.ENCRYPTED ? `compressed from ${raw} bytes` : `compressed ${raw}→${p.bytes.length} bytes`}` : `${raw} bytes`, p.flags & FLAGS.ENCRYPTED ? (p.flags & FLAGS.PAIRED ? "🔑 encrypted to paired device" : "🔒 encrypted") : null, `${parts.length} chunk${parts.length > 1 ? "s" : ""}`];
     $("size").textContent = notes.filter(Boolean).join(" · ");
     $("duration").textContent = `≈ ${(ms / 1000).toFixed(1)} s of sound${mode() === "auto" ? ` (Auto: ${auto.current})` : ""}`;
     $("btn-send").disabled = $("btn-wav").disabled = false;
@@ -271,15 +281,66 @@ async function updateSize() {
 }
 for (const id of ["message", "pass-send"]) $(id).oninput = updateSize;
 $("use-pair").onchange = updateSize;
-document.querySelectorAll('input[name="mode"]').forEach(r => (r.onchange = updateSize));
-updateSize();
+function syncModeUI() {
+  const isAuto = $("auto").checked;
+  $("mode-slider").disabled = isAuto;
+  if (isAuto) $("mode-slider").value = ORDER.indexOf(auto.current);
+  const m = isAuto ? auto.current : ORDER[+$("mode-slider").value];
+  $("mode-desc").textContent = isAuto ? `Auto is using ${MODE_DESC[m].split(":")[0]} right now (${MODE_DESC[m].split(": ")[1].replace(/\.$/, "").toLowerCase()}).` : MODE_DESC[m];
+  updateSize();
+}
+$("auto").onchange = syncModeUI;
+$("mode-slider").oninput = syncModeUI;
+syncModeUI();
+
+// ---------- photos ----------
+// Sound carries ~100–2000 bits/s, so a photo becomes a small JPEG thumbnail: shrink and lower the
+// quality until it fits in ~2.4 KB (≈10 s in Ultra, ≈1 min in Fast).
+async function makeThumbnail(file, budget = 2400) {
+  const bmp = await createImageBitmap(file);
+  const c = document.createElement("canvas");
+  for (const side of [192, 160, 128, 96, 72]) {
+    const k = side / Math.max(bmp.width, bmp.height);
+    c.width = Math.max(1, Math.round(bmp.width * Math.min(1, k)));
+    c.height = Math.max(1, Math.round(bmp.height * Math.min(1, k)));
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    for (const q of [0.7, 0.55, 0.4, 0.3]) {
+      const blob = await new Promise(r => c.toBlob(r, "image/jpeg", q));
+      if (blob.size <= budget) return { bytes: [...new Uint8Array(await blob.arrayBuffer())], w: c.width, h: c.height, q };
+    }
+  }
+  throw new Error("couldn't shrink the photo enough");
+}
+$("photo").onchange = async e => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const t = await makeThumbnail(file);
+    photo = t.bytes;
+    const url = URL.createObjectURL(new Blob([new Uint8Array(photo)], { type: "image/jpeg" }));
+    $("photo-preview").src = url;
+    $("photo-preview").hidden = $("photo-clear").hidden = false;
+    $("photo-info").textContent = `${t.w}×${t.h} thumbnail. Sends instead of the text; best in Turbo or Ultra.`;
+  } catch (err) {
+    $("photo-info").textContent = `Couldn't use that photo: ${err.message}`;
+  }
+  updateSize();
+};
+$("photo-clear").onclick = () => {
+  photo = null;
+  $("photo-preview").hidden = $("photo-clear").hidden = true;
+  $("photo-info").textContent = "";
+  updateSize();
+};
 
 $("btn-send").onclick = async () => {
   unlockAudio();
   const isAuto = mode() === "auto";
   const profile = effectiveMode(), confirm = isAuto || $("confirm").checked, volume = +$("volume").value;
   const { bytes, flags } = await pack($("message").value, sendOpts());
-  const parts = chunk(bytes), msgId = randomId(), total = parts.length;
+  const parts = chunk(bytes, chunkSize(profile)), msgId = randomId(), total = parts.length;
+  if (total > 255) return sendStatus("Too long for one message in this mode: try a faster mode or a shorter message.", "bad");
   ownMsgIds.add(msgId);
   const frame = i => modulateFrame(parts[i], profile, SR, { flags, msgId, seq: i, total }, { volume, lead: 0.08 });
   tx = new Transmission();
@@ -309,7 +370,7 @@ $("btn-send").onclick = async () => {
         const before = auto.current;
         auto.update(res);
         note = auto.current !== before ? ` Auto: switching to ${auto.current} for the next message.` : ` (${profile} mode)`;
-        updateSize();
+        syncModeUI();
       }
       sendStatus((res.delivered ? `Delivered ✓ (${res.rounds === 1 ? "first try" : `${res.rounds} rounds`})` : `Not confirmed: no receipt after ${res.rounds} rounds. Is the other device listening with receipts on?`) + note, res.delivered ? "ok" : "bad");
     }
@@ -338,7 +399,7 @@ async function waitForAck(msgId, timeoutMs) {
 $("btn-wav").onclick = async () => {
   const sr = 48000, profile = effectiveMode();
   const { bytes, flags } = await pack($("message").value, sendOpts());
-  const parts = chunk(bytes), msgId = randomId();
+  const parts = chunk(bytes, chunkSize(profile)), msgId = randomId();
   const frames = parts.map((c, i) => modulateFrame(c, profile, sr, { flags, msgId, seq: i, total: parts.length }, { volume: +$("volume").value }));
   const all = new Float32Array(frames.reduce((s, f) => s + f.length, 0));
   let o = 0;
@@ -427,7 +488,7 @@ function onDetect({ profile, header, etaMs }) {
   // Receipt timing: if this isn't the last chunk, plan a receipt for when the whole burst
   // should be over (in case the last chunk gets lost), unless the last chunk arrives first.
   if (header && !(header.flags & (FLAGS.ACK | FLAGS.TEST | FLAGS.FORUM)) && etaMs != null) {
-    const rest = (header.total - 1 - header.seq) * (frameSamples(PROFILES[profile], 48000, CHUNK_BYTES) / 48 + 120);
+    const rest = (header.total - 1 - header.seq) * (frameSamples(PROFILES[profile], 48000, chunkSize(profile)) / 48 + 120);
     scheduleReceipt(header.msgId, etaMs + rest + RECEIPT_DELAY_MS);
   }
 }
@@ -526,6 +587,13 @@ async function showMessage(done, f) {
 
 function renderMessage(li, res, done, f) {
   li.className = "ok";
+  if (res.image) {
+    const url = URL.createObjectURL(new Blob([new Uint8Array(res.image)], { type: "image/jpeg" }));
+    li.innerHTML = `<img class="received-photo" alt="Photo received through sound" /><div class="meta"><span>${now()}</span><span>${f.profile}</span><span>📷 ${(res.image.length / 1024).toFixed(1)} KB · ${done.total} chunk${done.total > 1 ? "s" : ""}</span>${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? '<span class="badge warn">⚠ possible replay</span>' : ""}<a download="airgap-photo.jpg">Save</a></div>`;
+    li.querySelector("img").src = url;
+    li.querySelector("a").href = url;
+    return;
+  }
   li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span>${done.total > 1 ? `<span>${done.total} chunks</span>` : ""}${res.compressed ? '<span class="badge">compressed</span>' : ""}${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? `<span class="badge warn">⚠ possible replay: sent ${Math.round(Math.abs(res.ageSec) / 60)} min ${res.ageSec < 0 ? "in the future" : "ago"}</span>` : ""}<span>SNR ${f.snrDb.toFixed(0)} dB</span><span>${f.corrected} byte${f.corrected === 1 ? "" : "s"} repaired</span><button>Copy</button></div>`;
   linkify(li.querySelector(".text"), res.text);
   li.querySelector("button").onclick = () => navigator.clipboard?.writeText(res.text);
@@ -796,7 +864,7 @@ async function post() {
   const profile = $("forum-mode").value, who = nick();
   try {
     const { bytes, flags } = await pack(`${who}${SEP}${text}`, { passphrase: $("forum-pass").value });
-    const parts = chunk(bytes), msgId = randomId(), total = parts.length;
+    const parts = chunk(bytes, chunkSize(profile)), msgId = randomId(), total = parts.length;
     ownMsgIds.add(msgId);
     $("post").value = "";
     const li = feedItem({ who, text, mine: true, meta: "sending…" });
