@@ -11,10 +11,14 @@ import { encodeWav } from "./wav.js";
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-// Two separate AudioContexts: one plays, one listens. Browsers can pause or re-route audio behind
-// the scenes (the microphone switching on, headphones connecting, Safari's "interrupted" state); with
-// separate contexts a hiccup on one side can't freeze the other, and each side checks itself.
-let playCtx = null, capCtx = null;
+// Playback and capture are kept completely separate:
+//  • Sending plays a WAV through an ordinary <audio> element. Safari (and iOS) only allow sound that
+//    starts inside a tap; an <audio> element "unlocked" by one tap can play later sounds, and on
+//    iPhone it plays even with the silent switch on (Web Audio is muted by it).
+//  • Listening uses a Web Audio context (capCtx) + AudioWorklet for raw microphone samples.
+// If a browser still blocks sound, a "Tap to allow sound" button appears instead of failing silently.
+const SR = 48000;
+let capCtx = null;
 
 /** Try to get a context running again, whatever state it's in ("suspended", "interrupted"…). */
 async function wake(c) {
@@ -22,12 +26,36 @@ async function wake(c) {
   return c?.state === "running";
 }
 
-/** The playback context, created on first use (inside a click) or rebuilt when `fresh`. */
-async function playbackContext(fresh = false) {
-  if (fresh && playCtx) { try { await playCtx.close(); } catch {} playCtx = null; }
-  if (!playCtx || playCtx.state === "closed") playCtx = new AudioContext();
-  await wake(playCtx);
-  return playCtx;
+const player = new Audio();
+player.preload = "auto";
+player.setAttribute("playsinline", "");
+const SILENT_URL = URL.createObjectURL(new Blob([encodeWav(new Float32Array(SR / 20), SR)], { type: "audio/wav" }));
+player.addEventListener("playing", () => (player.dataset.unlocked = "1"));
+
+/** Call FIRST THING in every click handler that may lead to sound: unlocks playback while the tap counts. */
+function unlockAudio() {
+  setAudioSession("playback");
+  if (player.dataset.unlocked) return;
+  player.src = SILENT_URL;
+  player.play().catch(() => {}); // calling play() inside the tap is what unlocks the element
+}
+
+/** Safari 17+ (navigator.audioSession): "playback" ignores the silent switch; "play-and-record" while listening. */
+function setAudioSession(type) {
+  try { if (navigator.audioSession && navigator.audioSession.type !== type) navigator.audioSession.type = type; } catch {}
+}
+
+/** Show a "tap to allow sound" banner; resolves after the user taps it (inside that tap, `onTap` runs). */
+function askForTap(text, onTap = () => {}) {
+  return new Promise(resolve => {
+    $("sound-text").textContent = text;
+    $("sound-banner").hidden = false;
+    $("btn-sound").onclick = () => {
+      $("sound-banner").hidden = true;
+      onTap();
+      resolve();
+    };
+  });
 }
 const mode = () => document.querySelector('input[name="mode"]:checked').value;
 const randomId = () => 1 + Math.floor(Math.random() * 254);
@@ -55,6 +83,7 @@ const listener = {
     return this.starting;
   },
   async build() {
+    setAudioSession("play-and-record");
     capCtx = new AudioContext();
     await wake(capCtx);
     // Turn OFF voice processing: echo cancellation and noise suppression would delete our tones.
@@ -94,6 +123,8 @@ const listener = {
     try {
       this.starting = this.build();
       await this.starting;
+      // Rebuilt without a tap: Safari may keep the new context paused until the user taps.
+      if (capCtx.state !== "running") await askForTap("Your browser paused the microphone.", () => wake(capCtx));
       onListenerRestart(why);
     } catch (e) {
       onListenerRestart(why, e);
@@ -122,52 +153,55 @@ class Transmission {
   constructor() {
     this.paused = false;
     this.stopped = false;
-    this.source = null;
     this.resumeWaiters = [];
   }
   /**
-   * Play a buffer; if paused part-way, wait and replay it from the start (a half-played frame is
-   * useless). Checks that playback is really advancing; if the browser has silently stalled the
-   * audio output, it rebuilds the audio context and tries again.
+   * Play samples; if paused part-way, wait and replay from the start (a half-played frame is
+   * useless). A watchdog checks the playback position keeps moving; if it freezes, it retries,
+   * and if the browser blocks sound it asks for a tap instead of failing silently.
    */
   async play(samples) {
-    let rebuilds = 0;
-    for (;;) {
-      if (this.stopped) throw new Error("stopped");
-      if (this.paused) await new Promise(r => this.resumeWaiters.push(r));
-      if (this.stopped) throw new Error("stopped");
-      const ac = await playbackContext(rebuilds > 0);
-      if (ac.state !== "running") throw new Error("the browser is blocking sound. Tap the page, check the volume and silent switch, then try again");
-      const buf = ac.createBuffer(1, samples.length, ac.sampleRate);
-      buf.copyToChannel(samples, 0);
-      const src = ac.createBufferSource();
-      src.buffer = buf;
-      src.connect(ac.destination);
-      this.source = src;
-      let finished = false;
-      const done = new Promise(r => (src.onended = () => { finished = true; r(); }));
-      src.start();
-      // Watchdog for the whole playback: the audio clock must keep moving. If it freezes for half
-      // a second (the browser silently paused or re-routed the output), rebuild and replay.
-      let last = ac.currentTime, lastMove = performance.now(), stalled = false;
-      while (!finished) {
-        await Promise.race([done, sleep(200)]);
-        if (finished) break;
-        if (ac.currentTime > last + 0.05) { last = ac.currentTime; lastMove = performance.now(); }
-        else if (performance.now() - lastMove > 500) { stalled = true; break; }
+    const url = URL.createObjectURL(new Blob([encodeWav(samples, SR)], { type: "audio/wav" }));
+    try {
+      let retries = 0;
+      for (;;) {
+        if (this.stopped) throw new Error("stopped");
+        if (this.paused) await new Promise(r => this.resumeWaiters.push(r));
+        if (this.stopped) throw new Error("stopped");
+        setAudioSession("playback");
+        player.onended = null;
+        player.src = url;
+        let finished = false;
+        const done = new Promise(r => (player.onended = () => { finished = true; r(); }));
+        try {
+          await player.play();
+        } catch (e) {
+          if (e.name !== "NotAllowedError" && e.name !== "AbortError") throw e;
+          await askForTap("Your browser paused the sound.", () => player.play().catch(() => {}));
+          continue;
+        }
+        let last = player.currentTime, lastMove = performance.now(), stalled = false;
+        while (!finished && !this.paused && !this.stopped) {
+          await Promise.race([done, sleep(200)]);
+          if (finished || this.paused || this.stopped) break;
+          if (player.currentTime > last + 0.05) { last = player.currentTime; lastMove = performance.now(); }
+          else if (performance.now() - lastMove > 800) { stalled = true; break; }
+        }
+        if (stalled) {
+          player.pause();
+          if (++retries > 2) throw new Error("audio output keeps stalling. Try reloading the page");
+          continue;
+        }
+        if (finished && !this.paused && !this.stopped) return;
+        player.pause(); // paused or stopped part-way: loop round (replays from the start, or throws)
       }
-      this.source = null;
-      if (stalled) {
-        try { src.onended = null; src.stop(); } catch {}
-        if (++rebuilds > 2) throw new Error("audio output keeps stalling. Try reloading the page");
-        continue;
-      }
-      if (!this.paused && !this.stopped) return; // finished normally
+    } finally {
+      URL.revokeObjectURL(url);
     }
   }
-  pause() { this.paused = true; try { this.source?.stop(); } catch {} }
+  pause() { this.paused = true; player.pause(); }
   resume() { this.paused = false; this.resumeWaiters.splice(0).forEach(r => r()); }
-  stop() { this.stopped = true; this.resume(); try { this.source?.stop(); } catch {} }
+  stop() { this.stopped = true; player.pause(); this.resume(); }
 }
 
 let tx = null;
@@ -215,12 +249,12 @@ document.querySelectorAll('input[name="mode"]').forEach(r => (r.onchange = updat
 updateSize();
 
 $("btn-send").onclick = async () => {
-  const ac = await playbackContext();
+  unlockAudio();
   const profile = mode(), confirm = $("confirm").checked, volume = +$("volume").value;
   const { bytes, flags } = await pack($("message").value, { passphrase: $("pass-send").value });
   const parts = chunk(bytes), msgId = randomId(), total = parts.length;
   ownMsgIds.add(msgId);
-  const frame = i => modulateFrame(parts[i], profile, ac.sampleRate, { flags, msgId, seq: i, total }, { volume, lead: 0.08 });
+  const frame = i => modulateFrame(parts[i], profile, SR, { flags, msgId, seq: i, total }, { volume, lead: 0.08 });
   tx = new Transmission();
   setSending(true);
   let sent = 0;
@@ -283,14 +317,14 @@ $("btn-wav").onclick = async () => {
 
 // ============================ range test (sender) ============================
 $("btn-range").onclick = async () => {
-  const ac = await playbackContext();
+  unlockAudio();
   const profile = mode(), run = randomId(), volume = +$("volume").value;
   tx = new Transmission();
   setSending(true);
   try {
     for (let i = 0; i < RANGE_COUNT; i++) {
       sendStatus(`Range test (${profile}): message ${i + 1} of ${RANGE_COUNT}…`, "busy");
-      await tx.play(modulateFrame([...enc.encode(testText(run, i))], profile, ac.sampleRate, { flags: FLAGS.TEST, msgId: run, seq: i, total: RANGE_COUNT }, { volume, lead: 0.1 }));
+      await tx.play(modulateFrame([...enc.encode(testText(run, i))], profile, SR, { flags: FLAGS.TEST, msgId: run, seq: i, total: RANGE_COUNT }, { volume, lead: 0.1 }));
       $("send-progress").value = (i + 1) / RANGE_COUNT;
       await sleep(250);
     }
@@ -320,6 +354,7 @@ $("btn-listen").onclick = async () => {
     status.className = "status";
     return;
   }
+  unlockAudio(); // so this device can chirp receipts back later
   try {
     await listener.start("receive");
     receiving = true;
@@ -400,9 +435,8 @@ async function sendReceipt(msgId) {
   const st = reasm.status(msgId), profile = msgProfile.get(msgId);
   if (!st || !profile) return;
   receiptLog.push({ msgId, have: st.have.slice() });
-  const ac = await playbackContext();
   const t = new Transmission();
-  await t.play(modulateFrame(ackPayload(msgId, st.total, st.have), profile, ac.sampleRate, { flags: FLAGS.ACK, msgId, seq: 0, total: 1 }, { volume: 0.9, lead: 0.05 })).catch(() => {});
+  await t.play(modulateFrame(ackPayload(msgId, st.total, st.have), profile, SR, { flags: FLAGS.ACK, msgId, seq: 0, total: 1 }, { volume: 0.9, lead: 0.05 })).catch(() => {});
 }
 
 // ---------- inbox ----------
@@ -580,4 +614,4 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
 
-window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, linkify, listener, contexts: () => ({ playCtx, capCtx }), frames: () => frameCount };
+window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, linkify, listener, contexts: () => ({ capCtx }), player, SILENT_URL, frames: () => frameCount };
