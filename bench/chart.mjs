@@ -1,73 +1,71 @@
-// Draws docs/benchmark.svg from docs/benchmark.json (no dependencies).   node bench/chart.mjs
+// Draws docs/benchmark.svg from docs/benchmark.json (no dependencies).
+//   node bench/chart.mjs [in.json out.svg]
 import { readFileSync, writeFileSync } from "node:fs";
 
-const d = JSON.parse(readFileSync(new URL("../docs/benchmark.json", import.meta.url)));
-const C = { surface: "#ffffff", text: "#191919", muted: "#666666", grid: "#e6e6e6", fast: "#257de0", turbo: "#f47230", robust: "#00b894", quiet: "#f2a600", old: "#9b9b9b" };
-const W = 900, H = 820;
+const IN = process.argv[2] ?? new URL("../docs/benchmark.json", import.meta.url), OUT = process.argv[3] ?? new URL("../docs/benchmark.svg", import.meta.url);
+const d = JSON.parse(readFileSync(IN));
+const C = { surface: "#ffffff", ink: "#191919", ink2: "#666666", grid: "#e7e7e7", now: "#257de0", old: "#9b9b9b", two: "#f47230" };
+const W = 900, H = 1110;
+const NAMES = { robust: "Robust", quiet: "Quiet", party: "Party", fast: "Fast", turbo: "Turbo", ultra: "Ultra" };
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
-
-function axes({ x0, y0, w, h, xs, X, Y, yTicks, yFmt, xLabel, title, subtitle }) {
-  let g = `<text x="${x0}" y="${y0 - 30}" font-size="14" font-weight="600" fill="${C.text}">${esc(title)}</text>`;
-  g += `<text x="${x0}" y="${y0 - 13}" font-size="11.5" fill="${C.muted}">${esc(subtitle)}</text>`;
-  for (const v of yTicks) {
-    g += `<line x1="${x0}" x2="${x0 + w}" y1="${Y(v)}" y2="${Y(v)}" stroke="${C.grid}"/>`;
-    g += `<text x="${x0 - 8}" y="${Y(v) + 4}" font-size="11" fill="${C.muted}" text-anchor="end">${yFmt(v)}</text>`;
-  }
-  for (const v of xs) g += `<text x="${X(v)}" y="${y0 + h + 17}" font-size="11" fill="${C.muted}" text-anchor="middle">${v}</text>`;
-  g += `<text x="${x0 + w / 2}" y="${y0 + h + 36}" font-size="11.5" fill="${C.muted}" text-anchor="middle">${esc(xLabel)}</text>`;
-  return g;
-}
-const line = (pts, X, Y, color, dash = "") =>
-  `<polyline fill="none" stroke="${color}" stroke-width="2" ${dash ? `stroke-dasharray="${dash}"` : ""} stroke-linejoin="round" points="${pts.map(([x, y]) => `${X(x)},${Y(y)}`).join(" ")}"/>` +
-  pts.map(([x, y]) => `<circle cx="${X(x)}" cy="${Y(y)}" r="3.5" fill="${color}" stroke="${C.surface}" stroke-width="2"/>`).join("");
-const legend = (x, y, items) => items.map(([label, color], i) => `<rect x="${x + i * 118}" y="${y - 10}" width="12" height="12" rx="2" fill="${color}"/><text x="${x + i * 118 + 17}" y="${y}" font-size="12" fill="${C.text}">${esc(label)}</text>`).join("");
+const minus = v => String(v).replace("-", "−");
+const text = (x, y, s, { size = 11.5, fill = C.ink2, anchor = "start", weight = 400 } = {}) => `<text x="${x}" y="${y}" font-size="${size}" fill="${fill}" text-anchor="${anchor}" font-weight="${weight}">${esc(s)}</text>`;
+const heading = (x, y, title, sub) => text(x, y, title, { size: 14, fill: C.ink, weight: 600 }) + text(x, y + 17, sub);
+const dot = (x, y, fill) => `<circle cx="${x}" cy="${y}" r="5" fill="${fill}" stroke="${C.surface}" stroke-width="2"/>`;
+const line = (pts, color) => `<polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${pts.map(p => p.join(",")).join(" ")}"/>` + pts.map(([x, y]) => dot(x, y, color)).join("");
+const legend = (x, y, items) => { let out = ""; for (const [label, color] of items) { out += dot(x + 5, y - 4, color) + text(x + 15, y, label, { size: 12, fill: C.ink }); x += 34 + label.length * 6.4; } return out; };
 
 let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif">
-<rect width="${W}" height="${H}" fill="${C.surface}"/>
-<text x="20" y="30" font-size="17" font-weight="600" fill="${C.text}">AirGap in a simulated room: ${d.trials} messages of ${d.messageChars} characters per point</text>
-<text x="20" y="50" font-size="12" fill="${C.muted}">${d.totalWrongDecodes} wrong messages accepted across every trial: failures are always detected and reported, never shown as text</text>`;
+<rect width="${W}" height="${H}" fill="${C.surface}"/>`;
+svg += text(20, 30, "AirGap 3.0 in a simulated room, compared with 2.9", { size: 17, fill: C.ink, weight: 600 });
+svg += text(20, 50, `${d.trials} messages of ${d.messageChars} characters per point; ${d.totalWrongDecodes} wrong messages accepted in ${d.totalTrials.toLocaleString("en")} trials`, { size: 12 });
 
-// Panel 1: success vs noise
+// 1. Noise: how weak a signal each mode still copes with.
 {
-  const x0 = 70, y0 = 118, w = 360, h = 210, xs = d.noise.fast.map(r => r.snrDb);
-  const X = v => x0 + ((v - xs[0]) / (xs[xs.length - 1] - xs[0])) * w, Y = v => y0 + h - v * h;
-  svg += axes({ x0, y0, w, h, xs: xs.filter((_, i) => i % 2 === 0), X, Y, yTicks: [0, 0.25, 0.5, 0.75, 1], yFmt: v => `${v * 100}%`, xLabel: "signal-to-noise ratio (dB) →", title: "Noise", subtitle: "close range: RT60 0.3 s, direct-to-reverb 10 dB" });
-  for (const k of ["fast", "turbo", "robust", "quiet"]) svg += line(d.noise[k].map(r => [r.snrDb, r.success]), X, Y, C[k]);
-  svg += legend(x0, y0 + h + 62, [["fast", C.fast], ["turbo", C.turbo], ["robust", C.robust]]) + legend(x0, y0 + h + 82, [["quiet", C.quiet]]);
+  const x0 = 90, w = 720, y0 = 150, step = 32, lo = -24, hi = 8, X = v => x0 + ((v - lo) / (hi - lo)) * w;
+  const rows = Object.entries(d.efficiency), bottom = y0 + step * rows.length - 8;
+  svg += heading(20, 88, "Noise: the weakest signal each mode can be heard at", "signal-to-noise ratio (dB) where 90% of messages arrive; further left is better") + legend(640, 88, [["v2.9", C.old], ["v3.0", C.now]]);
+  for (let v = lo; v <= hi; v += 4) svg += `<line x1="${X(v)}" x2="${X(v)}" y1="${y0 - 20}" y2="${bottom}" stroke="${C.grid}"/>` + text(X(v), bottom + 17, minus(v), { size: 11, anchor: "middle" });
+  rows.forEach(([k, e], i) => {
+    const y = y0 + i * step, a = e.thresholdSnrDb, b = e.v29SnrDb;
+    svg += text(x0 - 14, y + 4, NAMES[k], { size: 12.5, fill: C.ink, anchor: "end" });
+    if (a == null) return;
+    svg += `<line x1="${X(a)}" x2="${X(b)}" y1="${y}" y2="${y}" stroke="${C.grid}" stroke-width="4" stroke-linecap="round"/>` + dot(X(b), y, C.old) + dot(X(a), y, C.now);
+    svg += text(X(b) + 12, y + 4, `${e.gainDb.toFixed(1)} dB better`, { size: 12, fill: C.ink });
+  });
 }
-// Panel 2: echo
-{
-  const x0 = 520, y0 = 118, w = 340, h = 210, xs = d.echo[1].map(r => r.drrDb), lo = Math.min(...xs), hi = Math.max(...xs);
+
+/** A success-rate panel: series = [[label, colour, [[x, y]…]]…]. */
+function panel({ x0, y0, w = 340, h = 150, title, sub, series, xLabel, every = 1 }) {
+  const xs = [...new Set(series.flatMap(s => s[2].map(p => p[0])))].sort((a, b) => a - b), lo = xs[0], hi = xs[xs.length - 1];
   const X = v => x0 + ((v - lo) / (hi - lo)) * w, Y = v => y0 + h - v * h;
-  svg += axes({ x0, y0, w, h, xs, X, Y, yTicks: [0, 0.25, 0.5, 0.75, 1], yFmt: v => `${v * 100}%`, xLabel: "direct-to-reverb ratio (dB)  ← more echo", title: "Echo (fast mode)", subtitle: "RT60 0.7 s, SNR 10 dB" });
-  svg += line(d.echo[1].map(r => [r.drrDb, r.success]), X, Y, C.old, "5 4") + line(d.echo[2].map(r => [r.drrDb, r.success]), X, Y, C.fast);
-  svg += legend(x0, y0 + h + 62, [["no hopping", C.old], ["frequency hopping", C.fast]]);
+  let g = heading(x0 - 40, y0 - 62, title, sub) + legend(x0 - 40, y0 - 22, series.map(s => [s[0], s[1]]));
+  for (const v of [0, 0.5, 1]) g += `<line x1="${x0}" x2="${x0 + w}" y1="${Y(v)}" y2="${Y(v)}" stroke="${C.grid}"/>` + text(x0 - 10, Y(v) + 4, `${v * 100}%`, { size: 11, anchor: "end" });
+  xs.filter((_, i) => (xs.length - 1 - i) % every === 0).forEach(v => (g += text(X(v), y0 + h + 18, minus(v), { size: 11, anchor: "middle" })));
+  g += text(x0 + w / 2, y0 + h + 36, xLabel, { anchor: "middle" });
+  for (const [, color, pts] of series) g += line(pts.map(([x, y]) => [X(x), Y(y)]), color);
+  return g;
 }
-// Panel 3: efficiency vs Shannon
+
+// 2. Echo.
+["fast", "robust"].forEach((k, i) => {
+  svg += panel({ x0: 60 + i * 450, y0: 460, title: `Echo: ${NAMES[k]} mode`, sub: "messages delivered; RT60 0.7 s, SNR 10 dB", xLabel: "← more echo · direct-to-reverb ratio (dB)", series: [["v2.9", C.old, [...d.v29.echo[k]].sort((a, b) => a[0] - b[0])], ["v3.0", C.now, d.echo[k].map(r => [r.drrDb, r.success])]] });
+});
+// 3. Combining re-sent copies.
+["fast", "turbo"].forEach((k, i) => {
+  svg += panel({ x0: 60 + i * 450, y0: 740, title: `Re-sending a lost chunk: ${NAMES[k]} mode`, sub: "chunks delivered; the second copy is decoded together with the first", xLabel: "signal-to-noise ratio (dB)", series: [["one copy", C.now, d.combine[k].map(r => [r.snrDb, r.one])], ["two tries, not combined", C.old, d.combine[k].map(r => [r.snrDb, r.twoTries])], ["two, combined", C.two, d.combine[k].map(r => [r.snrDb, r.two])]] });
+});
+// 4. Shannon.
 {
-  const x0 = 70, y0 = 520, w = 790, h = 220, xmin = -10, xmax = 25, ymin = -2, ymax = 1; // log10 bits/s/Hz
-  const X = v => x0 + ((v - xmin) / (xmax - xmin)) * w, Y = v => y0 + h - ((Math.log10(v) - ymin) / (ymax - ymin)) * h;
-  svg += axes({ x0, y0, w, h, xs: [-10, -5, 0, 5, 10, 15, 20, 25], X, Y, yTicks: [0.01, 0.1, 1, 10], yFmt: v => `${v}`, xLabel: "in-band SNR where 90% of messages get through (dB)", title: "Efficiency vs the Shannon limit (bits per second per Hz of bandwidth)", subtitle: "curve: C/B = log₂(1 + SNR), the most ANY scheme could carry at that SNR; points: AirGap's actual payload rate, all overheads included" });
-  const curve = [];
-  for (let s = xmin; s <= xmax; s += 0.5) curve.push([s, Math.log2(1 + 10 ** (s / 10))]);
-  svg += `<polyline fill="none" stroke="${C.old}" stroke-width="2" points="${curve.map(([x, y]) => `${X(x)},${Y(y)}`).join(" ")}"/>`;
-  svg += `<text x="${X(20.5)}" y="${Y(Math.log2(1 + 10 ** 2.05)) - 8}" font-size="11.5" fill="${C.muted}" text-anchor="end">Shannon limit</text>`;
-  // The three FSK modes sit close together, so their labels are stacked to the right with leader lines.
-  const slots = { turbo: null, robust: 0, quiet: 1, fast: 2 };
-  for (const [k, e] of Object.entries(d.efficiency)) {
-    if (e.inbandSnrDb == null) continue;
-    const x = X(e.inbandSnrDb), y = Y(e.efficiency);
-    const label = `${k}: ${e.goodput.toFixed(0)} bit/s, ${(100 * e.fractionOfShannon).toFixed(0)}% of the limit`;
-    if (slots[k] == null) {
-      svg += `<text x="${x + 10}" y="${y + 4}" font-size="12" fill="${C.text}">${label}</text>`;
-    } else {
-      const lx = X(3), ly = Y(0.06) - slots[k] * 17;
-      svg += `<polyline fill="none" stroke="${C.muted}" stroke-width="0.8" points="${x},${y} ${lx - 6},${ly - 4}"/>`;
-      svg += `<text x="${lx}" y="${ly}" font-size="12" fill="${C.text}">${label}</text>`;
-    }
-    svg += `<circle cx="${x}" cy="${y}" r="6" fill="${C[k]}" stroke="${C.surface}" stroke-width="2"/>`;
-  }
+  const x0 = 90, y0 = 1000, w = 600, step = 14, rows = Object.entries(d.efficiency).filter(([, e]) => e.fractionOfShannon != null), max = Math.max(0.2, ...rows.map(([, e]) => e.fractionOfShannon));
+  svg += heading(20, y0 - 34, "Speed as a share of the Shannon limit", "the most any scheme could carry at the SNR where that mode still delivers 90% (all overheads included)");
+  rows.forEach(([k, e], i) => {
+    const y = y0 + i * (step + 3), bw = (e.fractionOfShannon / max) * w;
+    svg += text(x0 - 14, y + step - 3, NAMES[k], { size: 12.5, fill: C.ink, anchor: "end" });
+    svg += `<path d="M${x0} ${y}h${bw - 4}q4 0 4 4v${step - 8}q0 4 -4 4h${-(bw - 4)}z" fill="${C.now}"/>`;
+    svg += text(x0 + bw + 8, y + step - 3, `${(100 * e.fractionOfShannon).toFixed(0)}%`, { size: 12, fill: C.ink });
+  });
 }
 svg += `</svg>\n`;
-writeFileSync(new URL("../docs/benchmark.svg", import.meta.url), svg);
-console.log("wrote docs/benchmark.svg");
+writeFileSync(OUT, svg);
+console.log(`wrote ${process.argv[3] ?? "docs/benchmark.svg"}`);

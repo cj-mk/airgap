@@ -4,13 +4,14 @@ import { FLAGS } from "./modem.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
 export const CHUNK_BYTES = 64;
-export const MAX_PACKED_BYTES = 12500; // also keeps every mode under 255 chunks (the header's 1-byte count)
+export const MAX_CHUNKS = 255; // the header counts chunks in one byte
+export const MAX_PACKED_BYTES = 255 * 48; // so that even the smallest chunks stay within MAX_CHUNKS
 /**
  * Bytes per chunk for each mode. Every chunk pays a fixed cost (sync chirp + header), so fast modes
- * use bigger chunks (up to 180 bytes, the most one Reed–Solomon codeword can protect here); slow
- * modes keep chunks small so a lost chunk is cheap to re-send.
+ * use bigger chunks (up to 240 bytes, the modem's limit); slow modes keep chunks small so a lost chunk
+ * is cheap to re-send.
  */
-export const CHUNK_FOR = { robust: 48, quiet: 48, party: 64, fast: 64, turbo: 128, ultra: 180 };
+export const CHUNK_FOR = { robust: 48, quiet: 48, party: 64, fast: 64, turbo: 128, ultra: 240 };
 export const chunkSize = profile => CHUNK_FOR[profile] ?? CHUNK_BYTES;
 
 // ---------------------------------------------------------------------------------------------
@@ -304,7 +305,10 @@ export class Reassembler {
   }
   add({ msgId, seq, total, flags }, data, now = Date.now()) {
     let m = this.msgs.get(msgId);
-    if (!m || m.total !== total || now - m.last > 120000) {
+    // Message ids are only 1–254, so a different message can turn up with an id we've seen: it doesn't match
+    // what we stored, so start again instead of dropping it as a duplicate.
+    const clash = m && (m.total !== total || m.flags !== (flags & ~FLAGS.ACK) || (m.parts[seq] && (m.parts[seq].length !== data.length || m.parts[seq].some((b, i) => b !== data[i]))));
+    if (!m || clash || now - m.last > 120000) {
       m = { total, flags: flags & ~FLAGS.ACK, parts: new Array(total).fill(null), done: false, last: now };
       this.msgs.set(msgId, m);
     }
@@ -325,19 +329,22 @@ export class Reassembler {
 // ---------------------------------------------------------------------------------------------
 // Delivery with receipts (selective repeat): send every chunk, wait for a receipt listing which
 // arrived, resend only the missing ones, up to maxRounds. Transport-agnostic so it's testable:
-//   transmit(chunkIndices) -> Promise (resolves when the sound has finished playing)
+//   transmit(chunkIndices, round) -> Promise (resolves when the sound has finished playing). The round
+//     picks the parity version, so every re-sent copy adds new information (see modem.js)
 //   waitForAck(timeoutMs)  -> Promise<{ have: bool[] } | null>
 // ---------------------------------------------------------------------------------------------
 export async function deliver(total, { transmit, waitForAck, maxRounds = 4, ackTimeoutMs = 4000, onProgress = () => {} }) {
-  let missing = [...Array(total).keys()];
+  let missing = [...Array(total).keys()], receipts = 0, heard = false;
   for (let round = 1; round <= maxRounds; round++) {
-    onProgress({ round, sending: missing.slice(), total });
-    await transmit(missing);
+    onProgress({ round, sending: missing.slice(), total, heard });
+    await transmit(missing, round);
     const ack = await waitForAck(ackTimeoutMs);
+    heard = !!ack;
+    if (ack) receipts++;
     if (ack) missing = ack.have.map((ok, i) => (ok ? -1 : i)).filter(i => i >= 0);
     if (ack && missing.length === 0) return { delivered: true, rounds: round };
   }
-  return { delivered: false, rounds: maxRounds, missing };
+  return { delivered: false, rounds: maxRounds, missing, receipts };
 }
 
 // ---------------------------------------------------------------------------------------------

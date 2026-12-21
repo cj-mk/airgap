@@ -3,12 +3,14 @@
 //            optional delivery receipts (re-send what's missing), and a range test.
 //   Receive: microphone -> worker (find + decode frames) -> reassemble -> unpack -> inbox,
 //            sending receipts back, and tallying range tests.
+//   Demo:    demo.js (a simulated room, no second device needed).
 import { modulateFrame, frameSamples, FLAGS } from "./modem.js";
 import { PROFILES, maxFreq } from "./profiles.js";
-import { pack, unpack, chunk, Reassembler, ackPayload, parseAck, deliver, CHUNK_BYTES, chunkSize, testText, RANGE_COUNT, newKeyPair, pairKey, passphraseStrength } from "./message.js";
+import { pack, unpack, chunk, Reassembler, ackPayload, parseAck, deliver, MAX_CHUNKS, chunkSize, testText, RANGE_COUNT, newKeyPair, pairKey, passphraseStrength } from "./message.js";
 import { encodeWav } from "./wav.js";
+import { initDemo } from "./demo.js";
 
-export const VERSION = "2.9";
+export const VERSION = "3.0";
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -47,8 +49,10 @@ function setAudioSession(type) {
 }
 
 /** Show a "tap to allow sound" banner; resolves after the user taps it (inside that tap, `onTap` runs). */
+let dismissTap = () => {};
 function askForTap(text, onTap = () => {}) {
   return new Promise(resolve => {
+    dismissTap = () => { $("sound-banner").hidden = true; resolve(); };
     $("sound-text").textContent = text;
     $("sound-banner").hidden = false;
     $("btn-sound").onclick = () => {
@@ -60,12 +64,12 @@ function askForTap(text, onTap = () => {}) {
 }
 const ORDER = ["robust", "quiet", "party", "fast", "turbo", "ultra"];
 const MODE_DESC = {
-  robust: "Robust: slowest, most reliable. Echoey rooms and distance.",
-  quiet: "Quiet: near-silent (17.6–19.8 kHz). Needs a good speaker.",
-  party: "Party: above people's voices. For busy rooms.",
-  fast: "Fast: the everyday default.",
-  turbo: "Turbo: ~3× Fast, using the phase of 32 tones. Close range, quiet room.",
-  ultra: "Ultra: ~9× Fast, with 128 tones at once. Phones side by side, quiet room.",
+  robust: "Slowest and most reliable. For distance and echoey rooms.",
+  quiet: "Nearly silent (17.6–19.8 kHz). Needs a good speaker.",
+  party: "Pitched above people's voices. For busy rooms.",
+  fast: "The everyday default.",
+  turbo: "About 3× the speed of Fast. For close range.",
+  ultra: "About 10× the speed of Fast. For phones side by side.",
 };
 const mode = () => ($("auto").checked ? "auto" : ORDER[+$("mode-slider").value]);
 
@@ -74,7 +78,7 @@ const mode = () => ($("auto").checked ? "auto" : ORDER[+$("mode-slider").value])
 // deliveries, drop to a sturdier one as soon as chunks go missing.
 const LADDER = ["robust", "fast", "turbo", "ultra"];
 const auto = {
-  current: (() => { try { return localStorage.getItem("airgap-auto") || "fast"; } catch { return "fast"; } })(),
+  current: (() => { try { const m = localStorage.getItem("airgap-auto"); return LADDER.includes(m) ? m : "fast"; } catch { return "fast"; } })(),
   streak: 0,
   update({ delivered, rounds }) {
     let i = LADDER.indexOf(this.current);
@@ -87,17 +91,30 @@ const auto = {
 const effectiveMode = () => (mode() === "auto" ? auto.current : mode());
 const randomId = () => 1 + Math.floor(Math.random() * 254);
 
+/**
+ * Ids of messages this device is sending, so it can ignore its own sound. There are only 254 ids, so
+ * each one is let go 10 s after sending ends; otherwise other people's messages would get ignored too.
+ */
+const ownMsgIds = {
+  until: new Map(),
+  add(id) { this.until.set(id, Infinity); },
+  release(id) { this.until.set(id, performance.now() + 10000); },
+  has(id) { return (this.until.get(id) ?? 0) > performance.now(); },
+};
+
 // ============================ tabs ============================
+const TABS = ["send", "receive", "forum", "demo"];
 function selectTab(name) {
-  for (const t of ["send", "receive", "forum"]) {
+  for (const t of TABS) {
     $(`tab-${t}`).setAttribute("aria-selected", String(t === name));
     $(t).hidden = t !== name;
   }
 }
-$("tab-send").onclick = () => selectTab("send");
-$("tab-receive").onclick = () => selectTab("receive");
-$("tab-forum").onclick = () => selectTab("forum");
-if (!matchMedia("(pointer: coarse)").matches) selectTab("receive"); // phones send, laptops receive
+for (const t of TABS) $(`tab-${t}`).onclick = () => selectTab(t);
+for (const a of document.querySelectorAll('a[href="#demo"]')) a.onclick = e => { e.preventDefault(); selectTab("demo"); scrollTo(0, 0); };
+if (TABS.includes(location.hash.slice(1))) selectTab(location.hash.slice(1)); // e.g. a link to …/#demo
+else if (!matchMedia("(pointer: coarse)").matches) selectTab("receive"); // phones send, laptops receive
+initDemo();
 
 // ============================ microphone listener ============================
 // One shared listener (Receive tab + the sender while it waits for a receipt), with a watchdog:
@@ -108,7 +125,12 @@ const listener = {
     this.users.add(user);
     if (this.active) return;
     this.starting ??= this.build().finally(() => (this.starting = null));
-    return this.starting;
+    try { await this.starting; } catch (e) {
+      this.users.delete(user);
+      this.teardown(); // don't leave a half-built pipeline (or the microphone) open
+      throw e;
+    }
+    if (!this.users.size) this.teardown(); // stopped while it was still starting
   },
   async build() {
     setAudioSession("play-and-record");
@@ -126,7 +148,12 @@ const listener = {
       this.lastChunk = performance.now();
       this.worker.postMessage({ type: "audio", samples: data }, [data.buffer]);
     };
-    this.worker.onmessage = ({ data }) => (data.type === "frame" ? onFrame(data.frame) : data.type === "detect" ? onDetect(data) : null);
+    this.worker.onmessage = ({ data }) => {
+      if (data.type === "frame") onFrame(data.frame);
+      else if (data.type === "detect") onDetect(data);
+      else if (data.type === "error") console.warn("AirGap decoder restarted:", data.message);
+    };
+    this.worker.onerror = e => { console.warn("AirGap decoder stopped:", e.message); if (this.active) this.restart("the decoder stopped"); };
     const mute = capCtx.createGain();
     mute.gain.value = 0;
     src.connect(this.node).connect(mute).connect(capCtx.destination); // keeps the worklet running, silently
@@ -146,6 +173,7 @@ const listener = {
     if (idle > 3000 && !this.restarting) this.restart("no audio was arriving");
   },
   async restart(why) {
+    if (this.restarting) return;
     this.restarting = true;
     this.teardown();
     try {
@@ -153,7 +181,8 @@ const listener = {
       await this.starting;
       // Rebuilt without a tap: Safari may keep the new context paused until the user taps.
       if (capCtx.state !== "running") await askForTap("Your browser paused the microphone.", () => wake(capCtx));
-      onListenerRestart(why);
+      if (!this.users.size) this.teardown();
+      else onListenerRestart(why);
     } catch (e) {
       onListenerRestart(why, e);
     } finally {
@@ -177,6 +206,7 @@ const listener = {
 };
 
 // ============================ playback with pause / resume / stop ============================
+let playing = Promise.resolve(); // one sound at a time: a receipt mustn't cut into a message being sent
 class Transmission {
   constructor() {
     this.paused = false;
@@ -189,6 +219,13 @@ class Transmission {
    * and if the browser blocks sound it asks for a tap instead of failing silently.
    */
   async play(samples) {
+    const before = playing;
+    let free;
+    playing = new Promise(r => (free = r));
+    await before;
+    try { await this.playNow(samples); } finally { free(); }
+  }
+  async playNow(samples) {
     const url = URL.createObjectURL(new Blob([encodeWav(samples, SR)], { type: "audio/wav" }));
     try {
       let retries = 0;
@@ -204,6 +241,7 @@ class Transmission {
         try {
           await player.play();
         } catch (e) {
+          if (this.paused || this.stopped) continue; // our own pause() interrupted it
           if (e.name !== "NotAllowedError" && e.name !== "AbortError") throw e;
           await askForTap("Your browser paused the sound.", () => player.play().catch(() => {}));
           continue;
@@ -229,11 +267,10 @@ class Transmission {
   }
   pause() { this.paused = true; player.pause(); }
   resume() { this.paused = false; this.resumeWaiters.splice(0).forEach(r => r()); }
-  stop() { this.stopped = true; player.pause(); this.resume(); }
+  stop() { this.stopped = true; player.pause(); this.resume(); dismissTap(); }
 }
 
 let tx = null;
-const ownMsgIds = new Set();
 const ackWaiters = new Map();
 function setSending(on) {
   $("btn-send").hidden = on;
@@ -257,24 +294,32 @@ $("btn-stop").onclick = () => {
 };
 
 // ============================ send ============================
-let packed = null; // cache of the last pack() for the size display
 let pairing = null; // { key, code } after a successful pairing
-let photo = null; // bytes of an attached photo thumbnail (JPEG)
+let photo = null; // bytes of an attached photo thumbnail (WebP or JPEG)
 const sendOpts = () => ({ ...($("use-pair").checked && pairing ? { key: pairing.key } : { passphrase: $("pass-send").value }), ...(photo ? { image: photo } : {}) });
 
+const splitUp = (bytes, profile) => {
+  const parts = chunk(bytes, chunkSize(profile));
+  if (parts.length > MAX_CHUNKS) throw new RangeError("Too long for this mode: pick a faster mode or send less.");
+  return parts;
+};
+let sizeTurn = 0;
 async function updateSize() {
+  const turn = ++sizeTurn; // packing takes a moment: only the latest result may update the page
   const text = $("message").value;
   if (!text && !photo) { $("size").textContent = ""; $("duration").textContent = ""; $("btn-send").disabled = $("btn-wav").disabled = true; return; }
   try {
     const p = await pack(text, sendOpts());
-    packed = { text, pass: $("pass-send").value, ...p };
-    const raw = photo ? photo.length : enc.encode(text).length, parts = chunk(p.bytes, chunkSize(effectiveMode()));
-    const ms = parts.reduce((s, c) => s + frameSamples(PROFILES[effectiveMode()], 48000, c.length) / 48, 0) + 80 * parts.length;
+    if (turn !== sizeTurn) return;
+    const raw = photo ? photo.length : enc.encode(text).length, parts = splitUp(p.bytes, effectiveMode());
+    const ms = parts.reduce((s, c) => s + frameSamples(PROFILES[effectiveMode()], 48000, c.length) / 48, 0) + 160 * parts.length;
     const notes = [photo ? `📷 photo, ${(photo.length / 1024).toFixed(1)} KB` : p.flags & FLAGS.COMPRESSED ? `${p.flags & FLAGS.ENCRYPTED ? `compressed from ${raw} bytes` : `compressed ${raw}→${p.bytes.length} bytes`}` : `${raw} bytes`, p.flags & FLAGS.ENCRYPTED ? (p.flags & FLAGS.PAIRED ? "🔑 encrypted to paired device" : "🔒 encrypted") : null, `${parts.length} chunk${parts.length > 1 ? "s" : ""}`];
     $("size").textContent = notes.filter(Boolean).join(" · ");
     $("duration").textContent = `≈ ${(ms / 1000).toFixed(1)} s of sound${mode() === "auto" ? ` (Auto: ${auto.current})` : ""}`;
     $("btn-send").disabled = $("btn-wav").disabled = false;
   } catch (e) {
+    if (turn !== sizeTurn) return;
+    $("duration").textContent = "";
     $("size").textContent = e.message;
     $("btn-send").disabled = $("btn-wav").disabled = true;
   }
@@ -287,7 +332,7 @@ function syncModeUI() {
   $("mode-slider").disabled = isAuto;
   if (isAuto) $("mode-slider").value = ORDER.indexOf(auto.current);
   const m = isAuto ? auto.current : ORDER[+$("mode-slider").value];
-  $("mode-desc").textContent = isAuto ? `Auto is using ${MODE_DESC[m].split(":")[0]} right now (${MODE_DESC[m].split(": ")[1].replace(/\.$/, "").toLowerCase()}).` : MODE_DESC[m];
+  $("mode-desc").textContent = `${isAuto ? "Auto is using " : ""}${PROFILES[m].label}. ${MODE_DESC[m]}`;
   relabelPhotoQualities();
   updateSize();
 }
@@ -296,7 +341,7 @@ $("mode-slider").oninput = syncModeUI;
 syncModeUI();
 
 // ---------- photos ----------
-// Sound carries ~100–2000 bits/s, so a photo is re-encoded to fit a byte budget the user picks.
+// Sound carries ~50–2500 bits/s, so a photo is re-encoded to fit a byte budget the user picks.
 // WebP looks clearly better than JPEG at these tiny sizes; browsers that can't encode it
 // (older Safari) fall back to JPEG. Receivers tell the two apart from the first bytes.
 const PHOTO_QUALITY = {
@@ -331,6 +376,7 @@ async function makeThumbnail(file, { budget, maxSide }) {
       if (best) break;
     }
   }
+  bmp.close?.();
   if (!best) throw new Error("couldn't shrink the photo enough");
   return { bytes: [...new Uint8Array(await best.blob.arrayBuffer())], w: best.w, h: best.h, type: best.type };
 }
@@ -349,6 +395,7 @@ async function preparePhoto() {
   try {
     const t = await makeThumbnail(photoFile, PHOTO_QUALITY[$("photo-quality").value]);
     photo = t.bytes;
+    URL.revokeObjectURL($("photo-preview").src);
     $("photo-preview").src = URL.createObjectURL(new Blob([new Uint8Array(photo)], { type: t.type }));
     $("photo-preview").hidden = $("photo-clear").hidden = $("photo-quality").hidden = false;
     $("photo-info").textContent = `${t.w}×${t.h} ${t.type === "image/webp" ? "WebP" : "JPEG"}. Sends instead of the text.`;
@@ -373,26 +420,40 @@ $("photo-clear").onclick = () => {
   updateSize();
 };
 
+/** Ask for the microphone BEFORE sending if a receipt is wanted: asking afterwards would miss the receipt. */
+async function askForMicrophone() {
+  try {
+    const { state } = await navigator.permissions.query({ name: "microphone" });
+    if (state !== "prompt") return;
+    sendStatus("Allow the microphone so this device can hear the receipt…", "busy");
+    (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach(t => t.stop());
+  } catch {} // not supported or refused: waitForAck() deals with that
+}
+
+const NO_MIC = "no microphone";
 $("btn-send").onclick = async () => {
+  if (tx) return;
   unlockAudio();
   const isAuto = mode() === "auto";
   const profile = effectiveMode(), confirm = isAuto || $("confirm").checked, volume = +$("volume").value;
-  const { bytes, flags } = await pack($("message").value, sendOpts());
-  const parts = chunk(bytes, chunkSize(profile)), msgId = randomId(), total = parts.length;
-  if (total > 255) return sendStatus("Too long for one message in this mode: try a faster mode or a shorter message.", "bad");
-  ownMsgIds.add(msgId);
-  const frame = i => modulateFrame(parts[i], profile, SR, { flags, msgId, seq: i, total }, { volume, lead: 0.08 });
-  tx = new Transmission();
+  const t = (tx = new Transmission()), msgId = randomId();
   setSending(true);
-  let sent = 0;
-  const transmit = async indices => {
-    for (const i of indices) {
-      sendStatus(`Sending chunk ${i + 1} of ${total}…`, "busy");
-      await tx.play(frame(i));
-      $("send-progress").value = ++sent / (total * (confirm ? 1.3 : 1));
-    }
-  };
+  sendStatus("Preparing…", "busy");
+  $("send-progress").value = 0;
+  ownMsgIds.add(msgId);
   try {
+    const { bytes, flags } = await pack($("message").value, sendOpts());
+    const parts = splitUp(bytes, profile), total = parts.length;
+    if (confirm) await askForMicrophone();
+    let sent = 0;
+    // Each re-send (round 2, 3…) uses another parity version, which the receiver combines with what it already heard.
+    const transmit = async (indices, round = 1) => {
+      for (const i of indices) {
+        sendStatus(`${round > 1 ? "Re-sending" : "Sending"} chunk ${i + 1} of ${total}…`, "busy");
+        await t.play(modulateFrame(parts[i], profile, SR, { flags, msgId, seq: i, total, version: round - 1 }, { volume, lead: 0.08 }));
+        $("send-progress").value = ++sent / (total * (confirm ? 1.3 : 1));
+      }
+    };
     if (!confirm) {
       await transmit([...Array(total).keys()]);
       sendStatus(`Sent ${total} chunk${total > 1 ? "s" : ""} (${profile} mode).`, "ok");
@@ -400,9 +461,9 @@ $("btn-send").onclick = async () => {
       const ackMs = frameSamples(PROFILES[profile], 48000, 2 + Math.ceil(total / 8)) / 48 + 5000;
       const res = await deliver(total, {
         transmit,
-        waitForAck: ms => waitForAck(msgId, ms),
+        waitForAck: ms => waitForAck(msgId, ms, t),
         ackTimeoutMs: ackMs,
-        onProgress: ({ round, sending }) => round > 1 && sendStatus(`Receipt says ${sending.length} chunk${sending.length > 1 ? "s" : ""} missing: re-sending (round ${round})…`, "busy"),
+        onProgress: ({ round, sending, heard }) => round > 1 && sendStatus(heard ? `${sending.length} chunk${sending.length > 1 ? "s" : ""} didn't arrive: re-sending (round ${round})…` : `No receipt heard: sending again (round ${round})…`, "busy"),
       });
       let note = "";
       if (isAuto) {
@@ -411,21 +472,26 @@ $("btn-send").onclick = async () => {
         note = auto.current !== before ? ` Auto: switching to ${auto.current} for the next message.` : ` (${profile} mode)`;
         syncModeUI();
       }
-      sendStatus((res.delivered ? `Delivered ✓ (${res.rounds === 1 ? "first try" : `${res.rounds} rounds`})` : `Not confirmed: no receipt after ${res.rounds} rounds. Is the other device listening with receipts on?`) + note, res.delivered ? "ok" : "bad");
+      const problem = res.receipts ? `Not delivered: ${res.missing.length} of ${total} chunk${total > 1 ? "s" : ""} never got through. Move closer or try a more reliable mode.` : `Not confirmed: no receipt after ${res.rounds} tries. Is the other device listening, with receipts on?`;
+      sendStatus((res.delivered ? `Delivered ✓ (${res.rounds === 1 ? "first try" : `${res.rounds} rounds`})` : problem) + note, res.delivered ? "ok" : "bad");
     }
   } catch (e) {
-    sendStatus(e.message === "stopped" ? "Stopped." : `Error: ${e.message}`, "bad");
+    if (e.message === NO_MIC) sendStatus("Sent once. This device can't check it arrived without its microphone.", "ok");
+    else sendStatus(e.message === "stopped" ? "Stopped." : `Error: ${e.message}`, "bad");
   } finally {
-    setSending(false);
+    ownMsgIds.release(msgId);
     tx = null;
+    setSending(false);
   }
 };
 
 /** Listen for a receipt for msgId. Starts the microphone if it isn't already on. */
-async function waitForAck(msgId, timeoutMs) {
+async function waitForAck(msgId, timeoutMs, t) {
+  if (t.stopped) return null;
   sendStatus("Waiting for receipt…", "busy");
-  try { await listener.start("sender"); } catch { sendStatus("Microphone unavailable, so receipts can't be heard.", "bad"); return null; }
+  try { await listener.start("sender"); } catch { throw new Error(NO_MIC); }
   try {
+    if (t.stopped) return null; // Stop was pressed while the microphone was starting
     return await new Promise(resolve => {
       const t = setTimeout(() => { ackWaiters.delete(msgId); resolve(null); }, timeoutMs);
       ackWaiters.set(msgId, ack => { clearTimeout(t); ackWaiters.delete(msgId); resolve(ack); });
@@ -436,24 +502,31 @@ async function waitForAck(msgId, timeoutMs) {
 }
 
 $("btn-wav").onclick = async () => {
-  const sr = 48000, profile = effectiveMode();
-  const { bytes, flags } = await pack($("message").value, sendOpts());
-  const parts = chunk(bytes, chunkSize(profile)), msgId = randomId();
-  const frames = parts.map((c, i) => modulateFrame(c, profile, sr, { flags, msgId, seq: i, total: parts.length }, { volume: +$("volume").value }));
-  const all = new Float32Array(frames.reduce((s, f) => s + f.length, 0));
-  let o = 0;
-  for (const f of frames) { all.set(f, o); o += f.length; }
-  const url = URL.createObjectURL(new Blob([encodeWav(all, sr)], { type: "audio/wav" }));
-  Object.assign(document.createElement("a"), { href: url, download: "airgap-message.wav" }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  try {
+    const profile = effectiveMode(), msgId = randomId();
+    const { bytes, flags } = await pack($("message").value, sendOpts());
+    const parts = splitUp(bytes, profile);
+    const frames = parts.map((c, i) => modulateFrame(c, profile, SR, { flags, msgId, seq: i, total: parts.length }, { volume: +$("volume").value }));
+    const all = new Float32Array(frames.reduce((s, f) => s + f.length, 0));
+    let o = 0;
+    for (const f of frames) { all.set(f, o); o += f.length; }
+    const url = URL.createObjectURL(new Blob([encodeWav(all, SR)], { type: "audio/wav" }));
+    Object.assign(document.createElement("a"), { href: url, download: "airgap-message.wav" }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  } catch (e) {
+    sendStatus(e.message, "bad");
+  }
 };
 
 // ============================ range test (sender) ============================
 $("btn-range").onclick = async () => {
+  if (tx) return;
   unlockAudio();
   const profile = effectiveMode(), run = randomId(), volume = +$("volume").value;
   tx = new Transmission();
   setSending(true);
+  $("send-progress").value = 0;
+  ownMsgIds.add(run);
   try {
     for (let i = 0; i < RANGE_COUNT; i++) {
       sendStatus(`Range test (${profile}): message ${i + 1} of ${RANGE_COUNT}…`, "busy");
@@ -465,8 +538,9 @@ $("btn-range").onclick = async () => {
   } catch (e) {
     sendStatus(e.message === "stopped" ? "Range test stopped." : `Error: ${e.message}`, "bad");
   } finally {
-    setSending(false);
+    ownMsgIds.release(run);
     tx = null;
+    setSending(false);
   }
 };
 
@@ -475,7 +549,8 @@ let receiving = false;
 const RECEIPT_DELAY_MS = 1500; // give the sender's microphone time to switch on
 const receiptLog = [];
 const reasm = new Reassembler();
-const msgProfile = new Map(), ackTimers = new Map(), partialRows = new Map(), lockedRows = [];
+const incoming = new Map(); // msgId -> { profile, total } of messages being received
+const ackTimers = new Map(), partialRows = new Map(), lockedRows = [];
 
 $("btn-listen").onclick = async () => {
   const status = $("rx-status");
@@ -517,19 +592,31 @@ function idleStatus() {
   $("rx-status").className = "status live";
 }
 
-function onDetect({ profile, header, etaMs }) {
-  lastActivity = performance.now(); // someone is transmitting: the forum waits its turn
+const NOT_A_MESSAGE = FLAGS.ACK | FLAGS.TEST | FLAGS.FORUM | FLAGS.PAIR;
+const FAINT = 0.4; // below this chirp score, an unreadable "message" was most likely just noise
+
+function onDetect({ profile, header, etaMs, score }) {
+  // Someone is transmitting, until etaMs from now: the forum waits its turn.
+  if (header || score >= FAINT) lastActivity = performance.now() + Math.max(0, etaMs ?? 0);
   if (header && ownMsgIds.has(header.msgId)) return;
   if (forumOn && header && header.flags & FLAGS.FORUM) return forumStatus(`Someone is posting (${profile})…`);
-  if (!receiving) return;
+  if (!receiving || (!header && score < FAINT)) return;
   $("rx-status").textContent = header ? `Incoming (${profile}${header.total > 1 ? `, chunk ${header.seq + 1}/${header.total}` : ""})…` : `Incoming (${profile})…`;
   $("rx-status").className = "status busy";
-  // Receipt timing: if this isn't the last chunk, plan a receipt for when the whole burst
-  // should be over (in case the last chunk gets lost), unless the last chunk arrives first.
-  if (header && !(header.flags & (FLAGS.ACK | FLAGS.TEST | FLAGS.FORUM)) && etaMs != null) {
-    const rest = (header.total - 1 - header.seq) * (frameSamples(PROFILES[profile], 48000, chunkSize(profile)) / 48 + 120);
+  // Receipt timing: plan it for when the whole burst should be over, in case the last chunk gets lost.
+  // Even if nothing could be read, a receipt saying so makes the sender try again straight away.
+  if (header && !(header.flags & NOT_A_MESSAGE) && etaMs != null) {
+    if (incoming.get(header.msgId)?.total !== header.total || !header.version) incoming.set(header.msgId, { profile, total: header.total });
+    incoming.get(header.msgId).profile = profile;
+    const rest = chunksStillToCome(header) * (frameSamples(PROFILES[profile], 48000, chunkSize(profile)) / 48 + 250);
     scheduleReceipt(header.msgId, etaMs + rest + RECEIPT_DELAY_MS);
   }
+}
+
+/** Chunks expected after this one: all the later ones, or in a re-send only the later ones we lack. */
+function chunksStillToCome(h) {
+  const st = h.version > 0 ? reasm.status(h.msgId) : null;
+  return st && st.total === h.total ? st.have.filter((ok, i) => !ok && i > h.seq).length : h.total - 1 - h.seq;
 }
 
 let frameCount = 0;
@@ -538,29 +625,46 @@ function onFrame(f) {
   if (f.ok && f.header.flags & FLAGS.ACK) {
     const ack = parseAck(f.data);
     ackWaiters.get(ack.msgId)?.(ack);
+    if (receiving) idleStatus();
     return;
   }
-  lastActivity = performance.now();
-  if (f.ok && ownMsgIds.has(f.header.msgId)) return; // hearing ourselves
-  if (f.ok && f.header.flags & FLAGS.PAIR) return onPairFrame(f);
-  if (f.ok && f.header.flags & FLAGS.FORUM) return forumOn && forumFrame(f);
+  if (f.ok || f.header || f.score >= FAINT) lastActivity = performance.now();
+  if (f.header && ownMsgIds.has(f.header.msgId)) return; // hearing ourselves
+  if (f.ok && f.header.flags & FLAGS.PAIR) { if (receiving) idleStatus(); return onPairFrame(f); }
+  if (f.header && f.header.flags & FLAGS.FORUM) {
+    if (receiving) idleStatus();
+    if (!forumOn) return;
+    return f.ok ? forumFrame(f) : forumStatus("Part of a post was too noisy. Posts are sent twice, so the second copy may fix it…");
+  }
   if (!receiving) return;
   idleStatus();
   if (f.ok && f.header.flags & FLAGS.TEST) return rangeAdd(f);
   if (!f.ok) {
-    if (!(f.header && $("receipts").checked)) addFailure(f); // with receipts on, the sender will re-send it
+    if (!f.header) { if (f.score >= FAINT) unreadable(f); }
+    else if (!(f.header.flags & NOT_A_MESSAGE)) showPartial(f.header, f.profile, true);
     return;
   }
-  const h = f.header;
-  msgProfile.set(h.msgId, f.profile);
-  const done = reasm.add(h, f.data);
-  if (h.total > 1 && !done) showPartial(h.msgId);
-  if (h.seq === h.total - 1 || done) scheduleReceipt(h.msgId, RECEIPT_DELAY_MS);
+  const h = f.header, done = reasm.add(h, f.data);
+  const copies = Math.max(f.copies, incoming.get(h.msgId)?.copies ?? 1);
+  incoming.set(h.msgId, { profile: f.profile, total: h.total, copies });
+  if (!done) showPartial(h, f.profile);
+  if (done || chunksStillToCome(h) === 0) scheduleReceipt(h.msgId, RECEIPT_DELAY_MS);
   if (done) {
-    partialRows.get(h.msgId)?.remove();
-    partialRows.delete(h.msgId);
-    showMessage(done, f);
+    dropPartial(h.msgId);
+    clearTimeout(unreadTimer);
+    showMessage(done, { ...f, copies });
   }
+}
+
+/**
+ * A start was heard, but not even who it's from could be read. With receipts on, the sender will most
+ * likely try again, so only report it as lost if no message has come through 20 s later.
+ */
+let unreadTimer = 0;
+function unreadable(f) {
+  if (!$("receipts").checked) return addFailure(f);
+  clearTimeout(unreadTimer);
+  unreadTimer = setTimeout(() => receiving && addFailure(f), 20000);
 }
 
 function scheduleReceipt(msgId, delayMs) {
@@ -570,11 +674,12 @@ function scheduleReceipt(msgId, delayMs) {
 }
 
 async function sendReceipt(msgId) {
-  const st = reasm.status(msgId), profile = msgProfile.get(msgId);
-  if (!st || !profile) return;
-  receiptLog.push({ msgId, have: st.have.slice() });
-  const t = new Transmission();
-  await t.play(modulateFrame(ackPayload(msgId, st.total, st.have), profile, SR, { flags: FLAGS.ACK, msgId, seq: 0, total: 1 }, { volume: 0.9, lead: 0.05 })).catch(() => {});
+  ackTimers.delete(msgId);
+  const inc = incoming.get(msgId), st = reasm.status(msgId);
+  if (!inc || !receiving) return;
+  const have = st && st.total === inc.total ? st.have.slice() : new Array(inc.total).fill(false);
+  receiptLog.push({ msgId, have });
+  await new Transmission().play(modulateFrame(ackPayload(msgId, inc.total, have), inc.profile, SR, { flags: FLAGS.ACK, msgId, seq: 0, total: 1 }, { volume: 0.9, lead: 0.05 })).catch(() => {});
 }
 
 // ---------- inbox ----------
@@ -605,15 +710,35 @@ export function linkify(el, text) {
   el.append(text.slice(last));
 }
 
-function showPartial(msgId) {
+/** A row for a message that isn't complete yet. If nothing more arrives, it turns into a "lost" row. */
+function showPartial({ msgId, total, length }, profile, noisy = false) {
   const st = reasm.status(msgId);
-  let li = partialRows.get(msgId);
-  if (!li) { li = inboxRow("partial"); partialRows.set(msgId, li); }
-  li.textContent = `Receiving a ${st.total}-chunk message… ${st.have.filter(Boolean).length}/${st.total}`;
+  if (st?.done && st.total === total) return; // just a repeat of a message we already have
+  const got = st && st.total === total ? st.have.filter(Boolean).length : 0;
+  let row = partialRows.get(msgId);
+  if (!row) { row = { li: inboxRow("partial") }; partialRows.set(msgId, row); }
+  row.li.textContent = (total > 1 ? `Receiving a ${total}-chunk message… ${got}/${total}.` : "Receiving a message…") + (noisy ? " That part was too noisy; it will be combined with the next copy if the sender re-sends it." : "");
+  clearTimeout(row.timer);
+  const p = PROFILES[profile];
+  const roundTrip = (frameSamples(p, 48000, Math.max(length, chunkSize(profile))) + frameSamples(p, 48000, 34)) / 48 + 12000; // a receipt, a re-send, and some slack
+  const rest = Math.max(0, total - got) * (frameSamples(p, 48000, chunkSize(profile)) / 48 + 250);
+  row.timer = setTimeout(() => {
+    dropPartial(msgId);
+    addFailure({ profile, reason: total > 1 ? `only ${got} of ${total} chunks arrived` : "too noisy to repair" });
+  }, roundTrip + rest);
+}
+function dropPartial(msgId) {
+  const row = partialRows.get(msgId);
+  if (!row) return;
+  clearTimeout(row.timer);
+  row.li.remove();
+  partialRows.delete(msgId);
 }
 
 async function showMessage(done, f) {
-  const res = await unpack(done.bytes, done.flags, $("pass-recv").value, pairing?.key);
+  let res;
+  try { res = await unpack(done.bytes, done.flags, $("pass-recv").value, pairing?.key); }
+  catch { return addFailure({ profile: f.profile, reason: "it arrived but couldn't be unpacked" }); }
   const li = inboxRow(res.locked ? "locked" : "ok");
   if (res.locked) {
     li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span><span class="badge">🔒 encrypted</span></div>`;
@@ -624,25 +749,34 @@ async function showMessage(done, f) {
   renderMessage(li, res, done, f);
 }
 
+const combinedBadge = f => (f.copies > 1 ? `<span class="badge" title="No single copy was readable; together they were">combined ${f.copies} copies</span>` : "");
+
+/** Copy text and say so on the button (or say that it didn't work). */
+async function copyText(text, el) {
+  const before = el.textContent;
+  try { await navigator.clipboard.writeText(text); el.textContent = "Copied ✓"; } catch { el.textContent = "Couldn't copy"; }
+  setTimeout(() => (el.textContent = before), 2000);
+}
+
 function renderMessage(li, res, done, f) {
   li.className = "ok";
   if (res.image) {
     const type = imageType(res.image);
     const url = URL.createObjectURL(new Blob([new Uint8Array(res.image)], { type }));
-    li.innerHTML = `<img class="received-photo" alt="Photo received through sound" /><div class="meta"><span>${now()}</span><span>${f.profile}</span><span>📷 ${(res.image.length / 1024).toFixed(1)} KB · ${done.total} chunk${done.total > 1 ? "s" : ""}</span>${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? '<span class="badge warn">⚠ possible replay</span>' : ""}<a download="airgap-photo.${type === "image/webp" ? "webp" : "jpg"}">Save</a></div>`;
+    li.innerHTML = `<img class="received-photo" alt="Photo received through sound" /><div class="meta"><span>${now()}</span><span>${f.profile}</span><span>📷 ${(res.image.length / 1024).toFixed(1)} KB · ${done.total} chunk${done.total > 1 ? "s" : ""}</span>${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? '<span class="badge warn">⚠ possible replay</span>' : ""}${combinedBadge(f)}<a download="airgap-photo.${type === "image/webp" ? "webp" : "jpg"}">Save</a></div>`;
     li.querySelector("img").src = url;
     li.querySelector("a").href = url;
     return;
   }
-  li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span>${done.total > 1 ? `<span>${done.total} chunks</span>` : ""}${res.compressed ? '<span class="badge">compressed</span>' : ""}${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? `<span class="badge warn">⚠ possible replay: sent ${Math.round(Math.abs(res.ageSec) / 60)} min ${res.ageSec < 0 ? "in the future" : "ago"}</span>` : ""}<span>SNR ${f.snrDb.toFixed(0)} dB</span><span>${f.corrected} byte${f.corrected === 1 ? "" : "s"} repaired</span><button>Copy</button></div>`;
+  li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span>${done.total > 1 ? `<span>${done.total} chunks</span>` : ""}${res.compressed ? '<span class="badge">compressed</span>' : ""}${res.encrypted ? `<span class="badge">${res.paired ? "🔑 paired" : "🔒 decrypted"}</span>` : ""}${res.replay ? `<span class="badge warn">⚠ possible replay: sent ${Math.round(Math.abs(res.ageSec) / 60)} min ${res.ageSec < 0 ? "in the future" : "ago"}</span>` : ""}<span>SNR ${f.snrDb.toFixed(0)} dB</span><span>${f.corrected} bit${f.corrected === 1 ? "" : "s"} repaired</span>${combinedBadge(f)}<button>Copy</button></div>`;
   linkify(li.querySelector(".text"), res.text);
-  li.querySelector("button").onclick = () => navigator.clipboard?.writeText(res.text);
+  li.querySelector("button").onclick = e => copyText(res.text, e.target);
 }
 
 $("pass-recv").oninput = async () => {
   for (const row of lockedRows.slice()) {
     const res = await unpack(row.done.bytes, row.done.flags, $("pass-recv").value, pairing?.key);
-    if (!res.locked) {
+    if (!res.locked && lockedRows.includes(row)) { // (typing fast can start several checks at once)
       renderMessage(row.li, res, row.done, row.f);
       lockedRows.splice(lockedRows.indexOf(row), 1);
     }
@@ -651,8 +785,8 @@ $("pass-recv").oninput = async () => {
 
 function addFailure(f) {
   const li = inboxRow("fail");
-  const tip = f.reason === "header" ? "heard a sync chirp but couldn't read the header" : "too noisy to repair";
-  li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span><span>Try moving closer, turning the volume up, Robust mode, or turning on delivery confirmation.</span></div>`;
+  const tip = f.reason === "header" ? "heard a start, but couldn't read it. It was too noisy, or the other device has an older version of AirGap (reload the page there)" : f.reason;
+  li.innerHTML = `<div class="text"></div><div class="meta"><span>${now()}</span><span>${f.profile}</span><span>Try moving closer, turning the volume up, Robust mode, or turning on “Confirm delivery” when sending.</span></div>`;
   li.querySelector(".text").textContent = `Message lost: ${tip}.`;
 }
 
@@ -692,7 +826,7 @@ function renderRange() {
     ["Success rate", `${Math.round((100 * s.received) / RANGE_COUNT)}%`],
     ["Wrong (shown)", s.wrong],
     ["Mean SNR", isNaN(s.snr) ? "—" : `${s.snr.toFixed(1)} dB`],
-    ["Bytes repaired / msg", isNaN(s.corrected) ? "—" : s.corrected.toFixed(1)],
+    ["Bits repaired / msg", isNaN(s.corrected) ? "—" : s.corrected.toFixed(1)],
   ];
   $("range-stats").innerHTML = items.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");
 }
@@ -716,9 +850,8 @@ $("btn-range-copy").onclick = () => {
     const s = rangeSummary(r);
     return `| ${r.label} | ${r.profile} | ${s.received}/${RANGE_COUNT} | ${isNaN(s.snr) ? "—" : s.snr.toFixed(1)} | ${isNaN(s.corrected) ? "—" : s.corrected.toFixed(1)} |`;
   });
-  const md = ["| Setup | Mode | Received | Mean SNR (dB) | Bytes repaired / msg |", "|---|---|---|---|---|", ...rows].join("\n");
-  navigator.clipboard?.writeText(md);
-  $("range-copied").textContent = "Copied as a Markdown table";
+  const md = ["| Setup | Mode | Received | Mean SNR (dB) | Bits repaired / msg |", "|---|---|---|---|---|", ...rows].join("\n");
+  copyText(md, $("btn-range-copy"));
 };
 
 // ============================ pairing ============================
@@ -741,23 +874,24 @@ function showPaired() {
 $("btn-pair").onclick = async () => {
   unlockAudio();
   $("btn-pair").disabled = true;
+  const msgId = randomId();
+  ownMsgIds.add(msgId);
   try {
     const { kp, pub } = await newKeyPair();
-    const msgId = randomId();
-    ownMsgIds.add(msgId);
     pendingPair = { kp, pub };
     setPairStatus("Sending a pairing request… the other device should be on Receive or Forum, listening.", "status busy");
     await new Transmission().play(modulateFrame([1, ...pub], "fast", SR, { flags: FLAGS.PAIR, msgId }, { volume: +$("volume").value, lead: 0.08 }));
     setPairStatus("Waiting for the other device to accept…", "status busy");
     await listener.start("pair");
     const peer = await new Promise(r => { pendingPair.resolve = r; setTimeout(() => r(null), 30000); });
-    listener.stop("pair");
     if (!peer) return setPairStatus("No reply. Make sure the other device is listening, then try again.", "status bad");
     pairing = await pairKey(kp, pub, peer);
     showPaired();
   } catch (e) {
     setPairStatus(`Pairing failed: ${e.message}`, "status bad");
   } finally {
+    listener.stop("pair");
+    ownMsgIds.release(msgId);
     pendingPair = null;
     $("btn-pair").disabled = false;
   }
@@ -779,22 +913,24 @@ $("btn-pair-accept").onclick = async () => {
   const peer = incomingPair;
   incomingPair = null;
   if (!peer) return;
+  const msgId = randomId();
+  ownMsgIds.add(msgId);
   try {
     const { kp, pub } = await newKeyPair();
-    const msgId = randomId();
-    ownMsgIds.add(msgId);
     pairing = await pairKey(kp, pub, peer);
     setPairStatus("Replying to the pairing request…", "status busy");
     await new Transmission().play(modulateFrame([2, ...pub], "fast", SR, { flags: FLAGS.PAIR, msgId }, { volume: 0.9, lead: 0.08 }));
     showPaired();
   } catch (e) {
     setPairStatus(`Pairing failed: ${e.message}`, "status bad");
+  } finally {
+    ownMsgIds.release(msgId);
   }
 };
 
 // ---------- passphrase strength ----------
 for (const [input, meter] of [["pass-send", "pass-send-meter"], ["forum-pass", "forum-pass-meter"]]) {
-  const el = $(input), prev = el.oninput;
+  const el = $(input);
   el.addEventListener("input", () => {
     const s = passphraseStrength(el.value);
     $(meter).textContent = s ? `${s.label === "weak" ? "⚠ Weak" : s.label === "okay" ? "Okay" : "Strong"}: an attacker with one gaming GPU would need ~${s.crack} to guess it (~${s.bits} bits).${s.label !== "strong" ? " Four or more random words are much stronger." : ""}` : "";
@@ -807,7 +943,8 @@ for (const [input, meter] of [["pass-send", "pass-send-meter"], ["forum-pass", "
 // reply at once); instead each post is sent TWICE and duplicates are dropped, and a device waits
 // for a quiet gap before posting ("listen before talk"), like early radio networks did.
 let forumOn = false, lastActivity = 0, posting = false;
-const forumSeen = new Set(), forumReasm = new Reassembler(), forumLocked = [];
+let forumCount = 0;
+const forumReasm = new Reassembler(), forumLocked = [];
 const SEP = "\u001f"; // separates the nickname from the text inside a post
 
 function forumStatus(text, cls = "busy") {
@@ -856,23 +993,24 @@ function feedItem({ who, text, mine = false, meta = "", locked = false }) {
 
 async function forumFrame(f) {
   const done = forumReasm.add(f.header, f.data);
-  if (!done || forumSeen.has(done.msgId + ":" + done.bytes.length)) return;
-  forumSeen.add(done.msgId + ":" + done.bytes.length); // the second copy of a post is ignored
   forumStatus("Listening for posts from everyone nearby…", "live");
-  const res = await unpack(done.bytes, done.flags, $("forum-pass").value);
+  if (!done) return; // more chunks to come, or the second copy of a post we already have
+  forumCount++;
+  let res;
+  try { res = await unpack(done.bytes, done.flags, $("forum-pass").value); } catch { return; }
   if (res.locked) {
     const li = feedItem({ who: "someone", text: "", locked: true, meta: f.profile });
     forumLocked.push({ li, done, f });
     return;
   }
   const [who, ...rest] = res.text.split(SEP);
-  feedItem({ who: who || "anon", text: rest.join(SEP), meta: `${f.profile}${res.encrypted ? " · 🔒" : ""}` });
+  feedItem({ who: who || "anon", text: rest.join(SEP), meta: `${f.profile}${res.encrypted ? " · 🔒" : ""}${f.copies > 1 ? ` · combined ${f.copies} copies` : ""}` });
 }
 
 $("forum-pass").oninput = async () => {
   for (const row of forumLocked.slice()) {
     const res = await unpack(row.done.bytes, row.done.flags, $("forum-pass").value);
-    if (res.locked) continue;
+    if (res.locked || !forumLocked.includes(row)) continue;
     const [who, ...rest] = res.text.split(SEP);
     row.li.querySelector(".who").textContent = who;
     row.li.querySelector(".who").style.color = `hsl(${hue(who)} 70% 65%)`;
@@ -902,24 +1040,29 @@ async function post() {
   posting = true;
   $("btn-post").disabled = true;
   const profile = $("forum-mode").value, who = nick();
+  const msgId = randomId();
+  let li;
   try {
     const { bytes, flags } = await pack(`${who}${SEP}${text}`, { passphrase: $("forum-pass").value });
-    const parts = chunk(bytes, chunkSize(profile)), msgId = randomId(), total = parts.length;
+    const parts = splitUp(bytes, profile), total = parts.length;
     ownMsgIds.add(msgId);
     $("post").value = "";
-    const li = feedItem({ who, text, mine: true, meta: "sending…" });
+    li = feedItem({ who, text, mine: true, meta: "sending…" });
     await waitForQuiet();
     const t = new Transmission();
     for (let copy = 1; copy <= 2; copy++) {
       forumStatus(`Posting (${profile}${copy === 2 ? ", second copy" : ""})…`);
-      for (let i = 0; i < total; i++) await t.play(modulateFrame(parts[i], profile, SR, { flags: flags | FLAGS.FORUM, msgId, seq: i, total }, { volume: 0.9, lead: 0.08 }));
+      for (let i = 0; i < total; i++) await t.play(modulateFrame(parts[i], profile, SR, { flags: flags | FLAGS.FORUM, msgId, seq: i, total, version: copy - 1 }, { volume: 0.9, lead: 0.08 }));
       if (copy === 1) await sleep(900);
     }
     li.querySelector(".meta").textContent = `${now()} · ${profile} · sent ✓`;
     forumStatus(forumOn ? "Listening for posts from everyone nearby…" : "Posted. Join to hear replies.", forumOn ? "live" : "ok");
   } catch (e) {
     forumStatus(`Couldn't post: ${e.message}`, "bad");
+    if (li) li.querySelector(".meta").textContent = `${now()} · not sent`;
+    if (!$("post").value) $("post").value = text; // give the text back so it can be tried again
   } finally {
+    ownMsgIds.release(msgId);
     posting = false;
     $("btn-post").disabled = false;
   }
@@ -968,10 +1111,10 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
   const hadController = !!navigator.serviceWorker.controller;
   let reloaded = false;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (hadController && !reloaded && !tx && !receiving) { reloaded = true; location.reload(); }
+    if (hadController && !reloaded && !tx && !receiving && !forumOn && !posting) { reloaded = true; location.reload(); }
   });
   navigator.serviceWorker.register("sw.js").then(r => r.update()).catch(() => {});
 }
 $("version").textContent = $("version-top").textContent = `v${VERSION}`;
 
-window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, auto, forum: () => ({ forumOn, seen: forumSeen.size }), linkify, listener, contexts: () => ({ capCtx }), player, SILENT_URL, frames: () => frameCount };
+window.__airgap = { state: { runs, reasm, ownMsgIds, receiptLog }, auto, forum: () => ({ forumOn, seen: forumCount }), linkify, listener, contexts: () => ({ capCtx }), player, SILENT_URL, frames: () => frameCount };

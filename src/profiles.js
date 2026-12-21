@@ -18,27 +18,27 @@
 
 export const PROFILES = {
   fast: {
-    id: 0, label: "Fast", scheme: "fsk",
+    id: 10, label: "Fast", scheme: "fsk",
     bands: 4, tones: 16, hops: 2, base: 1500, spacing: 50, bandGap: 100,
     toneMs: 40, guardMs: 10, chirpMs: 250, gapMs: 60, chirp: [1400, 8200],
   },
   robust: {
-    id: 1, label: "Robust", scheme: "fsk",
+    id: 11, label: "Robust", scheme: "fsk",
     bands: 2, tones: 16, hops: 2, base: 1200, spacing: 25, bandGap: 150,
     toneMs: 80, guardMs: 20, chirpMs: 300, gapMs: 60, chirp: [1100, 2950],
   },
   party: {
-    id: 4, label: "Party", scheme: "fsk",
+    id: 14, label: "Party", scheme: "fsk",
     bands: 4, tones: 16, hops: 2, base: 8000, spacing: 50, bandGap: 100,
     toneMs: 40, guardMs: 10, chirpMs: 250, gapMs: 60, chirp: [7900, 14900],
   },
   quiet: {
-    id: 2, label: "Quiet", scheme: "fsk",
+    id: 12, label: "Quiet", scheme: "fsk",
     bands: 2, tones: 16, hops: 2, base: 17600, spacing: 100 / 3, bandGap: 100,
     toneMs: 60, guardMs: 15, chirpMs: 300, gapMs: 60, chirp: [17500, 19850],
   },
   turbo: {
-    id: 3, label: "Turbo", scheme: "dpsk",
+    id: 13, label: "Turbo", scheme: "dpsk",
     carriers: 32, base: 2000, spacing: 25, toneMs: 40, cpMs: 10,
     chirpMs: 250, gapMs: 40, chirp: [1800, 3600],
   },
@@ -46,7 +46,7 @@ export const PROFILES = {
     // Turbo's method over 4× the bandwidth: 128 tones from 1.8 to 5 kHz. Each tone gets less power,
     // so it needs a close, quiet setup (phones side by side). Chosen over a 64-tone/20 ms design
     // that was 8% faster but failed at lower SNR.
-    id: 5, label: "Ultra", scheme: "dpsk",
+    id: 15, label: "Ultra", scheme: "dpsk",
     carriers: 128, base: 1800, spacing: 25, toneMs: 40, cpMs: 10,
     chirpMs: 150, gapMs: 30, chirp: [1700, 5100],
   },
@@ -90,4 +90,19 @@ export function dataBand(p) {
 /** Highest frequency the profile uses (needs sampleRate > 2× this). */
 export function maxFreq(p) {
   return Math.max(p.chirp[1], dataBand(p)[1]);
+}
+
+export const RAMP_MS = 4; // FSK: fade in/out of each tone (avoids clicks)
+
+/** DPSK: digit -> quarter turns, so that neighbouring phases differ in only one bit (Gray code; its own inverse). */
+export const GRAY = [0, 1, 3, 2];
+
+/** Sample counts for a profile at a sample rate. */
+export function timing(p, sampleRate) {
+  const s = ms => Math.round((ms * sampleRate) / 1000);
+  return {
+    chirp: s(p.chirpMs), gap: s(p.gapMs), tone: s(p.toneMs), symbol: s(symbolMs(p)),
+    cp: p.cpMs ? s(p.cpMs) : 0,
+    ref: p.scheme === "dpsk" ? s(symbolMs(p)) : 0, // DPSK phase-reference symbol
+  };
 }

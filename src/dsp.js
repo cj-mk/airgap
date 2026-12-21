@@ -1,25 +1,36 @@
-// Signal-processing building blocks: FFT, Goertzel tone detector, chirp, CRC-16, high-pass filter.
+// Signal-processing building blocks: FFT, Goertzel tone detector, chirp finder, checksums, high-pass filter.
+
+const twiddles = new Map(); // n -> [cos, sin] tables (computing them once makes the FFT ~2x faster)
+function twiddle(n) {
+  let t = twiddles.get(n);
+  if (!t) {
+    t = [new Float64Array(n / 2), new Float64Array(n / 2)];
+    for (let i = 0; i < n / 2; i++) { t[0][i] = Math.cos((2 * Math.PI * i) / n); t[1][i] = -Math.sin((2 * Math.PI * i) / n); }
+    twiddles.set(n, t);
+  }
+  return t;
+}
 
 /** In-place iterative radix-2 FFT on separate real/imaginary arrays (length a power of 2). */
 export function fft(re, im, inverse = false) {
   const n = re.length;
+  if (n < 2) return;
   for (let i = 1, j = 0; i < n; i++) {
     let bit = n >> 1;
     for (; j & bit; bit >>= 1) j ^= bit;
     j ^= bit;
-    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+    if (i < j) { const a = re[i], b = im[i]; re[i] = re[j]; im[i] = im[j]; re[j] = a; im[j] = b; }
   }
-  for (let len = 2; len <= n; len <<= 1) {
-    const ang = ((inverse ? 2 : -2) * Math.PI) / len;
-    const wr = Math.cos(ang), wi = Math.sin(ang);
-    for (let i = 0; i < n; i += len) {
-      let cr = 1, ci = 0;
-      for (let k = 0; k < len / 2; k++) {
-        const a = i + k, b = a + len / 2;
+  const [wc, ws] = twiddle(n), sign = inverse ? -1 : 1;
+  for (let half = 1; half < n; half <<= 1) {
+    const step = n / (2 * half);
+    for (let k = 0; k < half; k++) {
+      const cr = wc[k * step], ci = sign * ws[k * step];
+      for (let a = k; a < n; a += 2 * half) {
+        const b = a + half;
         const xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
         re[b] = re[a] - xr; im[b] = im[a] - xi;
         re[a] += xr; im[a] += xi;
-        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
       }
     }
   }
@@ -28,20 +39,45 @@ export function fft(re, im, inverse = false) {
 
 export const nextPow2 = n => 1 << Math.ceil(Math.log2(Math.max(1, n)));
 
+const windows = new Map();
 /**
- * Goertzel algorithm: the power of ONE frequency in a block of samples, in O(N) — cheaper than
- * an FFT when we only care about a handful of tones. A Hann window reduces leakage from
- * neighbouring tones.
+ * Detector window: flat, with short raised-cosine edges. It is the exact shape of the tones we send, so it
+ * is their matched filter (the most sensitive detector possible in white noise).
  */
-export function tonePower(x, start, len, freq, sampleRate) {
-  const w = (2 * Math.PI * freq) / sampleRate, coeff = 2 * Math.cos(w);
+export function toneWindow(len, ramp) {
+  const key = `${len}:${ramp}`;
+  let w = windows.get(key);
+  if (!w) {
+    w = new Float64Array(len).fill(1);
+    for (let i = 0; i < ramp; i++) w[i] = w[len - 1 - i] = 0.5 - 0.5 * Math.cos((Math.PI * (i + 0.5)) / ramp);
+    windows.set(key, w);
+  }
+  return w;
+}
+
+/**
+ * Goertzel algorithm: the power of ONE frequency in a block of samples, in O(N), which is cheaper than
+ * an FFT when we only care about a handful of tones.
+ */
+export function tonePower(x, start, win, freq, sampleRate) {
+  const coeff = 2 * Math.cos((2 * Math.PI * freq) / sampleRate), len = win.length;
   let s1 = 0, s2 = 0;
   for (let i = 0; i < len; i++) {
-    const win = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (len - 1));
-    const s = (x[start + i] ?? 0) * win + coeff * s1 - s2;
+    const s = x[start + i] * win[i] + coeff * s1 - s2;
     s2 = s1; s1 = s;
   }
   return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+}
+
+/** Goertzel again, keeping the PHASE: X = Σ x[n]·e^(-jwn), for a tone with whole cycles in the block. */
+export function tonePhasor(x, start, len, freq, sampleRate) {
+  const w = (2 * Math.PI * freq) / sampleRate, c = Math.cos(w), coeff = 2 * c;
+  let s1 = 0, s2 = 0;
+  for (let i = 0; i < len; i++) {
+    const s = x[start + i] + coeff * s1 - s2;
+    s2 = s1; s1 = s;
+  }
+  return [c * s1 - s2, Math.sin(w) * s1];
 }
 
 /** Linear chirp from f0 to f1 Hz over `len` samples, with short raised-cosine fades. */
@@ -58,43 +94,73 @@ export function chirp(f0, f1, len, sampleRate, fade = 0.08) {
 }
 
 /**
- * Normalised cross-correlation of a template against a signal, via FFT:
- *   c[n] = Σ_k t[k] x[n+k] / ( ||t|| · ||x[n..n+L)|| )    ∈ [-1, 1]
- * A value near 1 means the template is (a scaled copy of) the signal at offset n, whatever
- * the volume. Returns a Float32Array of length x.length - t.length + 1.
+ * Finds chirps: normalised cross-correlation of a signal with several templates, via the FFT.
+ *   c[n] = Σ_k t[k]·x[n+k] / ( ‖t‖ · ‖x[n..n+L)‖ )   ∈ [-1, 1]
+ * A value near 1 means the template is a (scaled) copy of the signal at offset n, whatever the volume.
+ * The energy ‖x‖ only counts sound INSIDE the template's own band [lo, hi]: a hiss, hum or voice
+ * outside the band no longer hides a chirp. One forward FFT is shared by all the templates, and
+ * each needs one inverse FFT, which yields both the correlation (real part) and the filtered signal
+ * (imaginary part).
+ * @param templates [{ samples, lo, hi }]
+ * @returns one Float32Array per template, of length x.length - samples.length + 1
  */
-export function normalisedCorrelation(x, t) {
-  const L = t.length, M = x.length - L + 1;
-  if (M <= 0) return new Float32Array(0);
-  const N = nextPow2(x.length + L);
-  const xr = new Float64Array(N), xi = new Float64Array(N), tr = new Float64Array(N), ti = new Float64Array(N);
-  xr.set(x);
-  for (let i = 0; i < L; i++) tr[i] = t[L - 1 - i]; // time-reversed template = correlation
-  fft(xr, xi); fft(tr, ti);
-  for (let i = 0; i < N; i++) {
-    const r = xr[i] * tr[i] - xi[i] * ti[i], im = xr[i] * ti[i] + xi[i] * tr[i];
-    xr[i] = r; xi[i] = im;
+export class ChirpFinder {
+  constructor(templates, sampleRate) {
+    this.sampleRate = sampleRate;
+    this.templates = templates.map(t => ({ ...t, norm: Math.sqrt(t.samples.reduce((a, v) => a + v * v, 0)), spectra: new Map() }));
   }
-  fft(xr, xi, true);
-  let tn = 0;
-  for (let i = 0; i < L; i++) tn += t[i] * t[i];
-  tn = Math.sqrt(tn);
-  const out = new Float32Array(M);
-  let e = 0;
-  for (let i = 0; i < L; i++) e += x[i] * x[i];
-  for (let n = 0; n < M; n++) {
-    out[n] = xr[n + L - 1] / (tn * Math.sqrt(Math.max(e, 1e-12)));
-    e += (x[n + L] ?? 0) ** 2 - x[n] ** 2;
+  spectrum(t, N) {
+    let s = t.spectra.get(N);
+    if (!s) {
+      s = [new Float64Array(N), new Float64Array(N)];
+      s[0].set(t.samples);
+      fft(s[0], s[1]);
+      t.spectra.set(N, s);
+    }
+    return s;
   }
-  return out;
+  correlate(x) {
+    const N = nextPow2(x.length), re = new Float64Array(N), im = new Float64Array(N);
+    re.set(x);
+    fft(re, im);
+    return this.templates.map(t => {
+      const L = t.samples.length, M = x.length - L + 1;
+      if (M <= 0) return new Float32Array(0);
+      const [tr, ti] = this.spectrum(t, N), yr = new Float64Array(N), yi = new Float64Array(N);
+      const a = Math.floor((t.lo * N) / this.sampleRate), b = Math.ceil((t.hi * N) / this.sampleRate);
+      for (const [from, to] of [[a, b], [N - b, N - a]]) for (let i = from; i <= to; i++) {
+        const cr = re[i] * tr[i] + im[i] * ti[i], ci = im[i] * tr[i] - re[i] * ti[i]; // X·conj(T)
+        yr[i] = cr - im[i]; yi[i] = ci + re[i];                                       // + j·X
+      }
+      fft(yr, yi, true);
+      const out = new Float32Array(M);
+      let e = 0;
+      for (let i = 0; i < L; i++) e += yi[i] * yi[i];
+      for (let n = 0; n < M; n++) {
+        out[n] = yr[n] / (t.norm * Math.sqrt(Math.max(e, 1e-12)));
+        if (n + L < x.length) e += yi[n + L] ** 2 - yi[n] ** 2;
+      }
+      return out;
+    });
+  }
 }
 
-/** CRC-16/CCITT-FALSE: a 2-byte checksum to catch the rare case where error correction "fixes" to the wrong message. */
-export function crc16(bytes) {
-  let crc = 0xffff;
+/** CRC-24 (the OpenPGP polynomial): a 3-byte checksum. Damage slips past it about once in 17 million. */
+export function crc24(bytes) {
+  let crc = 0xb704ce;
   for (const b of bytes) {
-    crc ^= b << 8;
-    for (let i = 0; i < 8; i++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    crc ^= b << 16;
+    for (let i = 0; i < 8; i++) { crc <<= 1; if (crc & 0x1000000) crc ^= 0x1864cfb; }
+  }
+  return crc & 0xffffff;
+}
+
+/** CRC-8 (polynomial 0x2F), for the short frame header. */
+export function crc8(bytes) {
+  let crc = 0xff;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let i = 0; i < 8; i++) crc = crc & 0x80 ? ((crc << 1) ^ 0x2f) & 0xff : (crc << 1) & 0xff;
   }
   return crc;
 }

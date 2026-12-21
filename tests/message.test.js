@@ -138,7 +138,34 @@ test("photos: packed without text compression, unpacked as bytes, encryption wor
   assert.deepEqual(r.image, jpeg);
 });
 
-test("bigger chunks for faster modes, never above the 180-byte frame limit", async () => {
+test("bigger chunks for faster modes, never above the 240-byte frame limit", async () => {
   const { chunkSize } = await import("../src/message.js");
-  assert.ok(chunkSize("ultra") > chunkSize("fast") && chunkSize("ultra") <= 180 && chunkSize("robust") <= 64);
+  assert.ok(chunkSize("ultra") > chunkSize("fast") && chunkSize("ultra") <= 240 && chunkSize("robust") <= 64);
+});
+
+test("deliver tells transmit which round it is, so re-sent copies can carry new parity", async () => {
+  const calls = [], acks = [{ have: [true, false] }, null, { have: [true, true] }], heard = [];
+  const res = await deliver(2, { transmit: async (idx, round) => calls.push([round, ...idx]), waitForAck: async () => acks.shift(), onProgress: p => heard.push(p.heard) });
+  assert.deepEqual(calls, [[1, 0, 1], [2, 1], [3, 1]]);
+  assert.deepEqual(heard, [false, true, false]);
+  assert.equal(res.delivered, true);
+});
+
+test("deliver says whether it never heard a receipt, or heard that chunks were lost", async () => {
+  const none = await deliver(1, { transmit: async () => {}, waitForAck: async () => null, maxRounds: 2 });
+  assert.deepEqual([none.delivered, none.receipts, none.missing], [false, 0, [0]]);
+  const lost = await deliver(2, { transmit: async () => {}, waitForAck: async () => ({ have: [true, false] }), maxRounds: 2 });
+  assert.deepEqual([lost.delivered, lost.receipts, lost.missing], [false, 2, [1]]);
+});
+
+test("a new message that happens to reuse an id is not mistaken for a repeat", () => {
+  const r = new Reassembler(), h = { msgId: 9, seq: 0, total: 1, flags: 0 };
+  assert.deepEqual(r.add(h, [1, 2, 3]).bytes, [1, 2, 3]);
+  assert.equal(r.add(h, [1, 2, 3]), null, "a true repeat is ignored");
+  assert.deepEqual(r.add(h, [4, 5, 6]).bytes, [4, 5, 6]);
+});
+
+test("the longest message fits the header's chunk count in every mode", async () => {
+  const { chunkSize, MAX_PACKED_BYTES, MAX_CHUNKS } = await import("../src/message.js");
+  for (const m of ["robust", "quiet", "party", "fast", "turbo", "ultra"]) assert.ok(Math.ceil(MAX_PACKED_BYTES / chunkSize(m)) <= MAX_CHUNKS);
 });

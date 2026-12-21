@@ -8,8 +8,8 @@ let rx = null, config = null;
 function build() {
   rx = new Receiver(config.sampleRate, {
     profiles: config.profiles,
-    onFrame: f => postMessage({ type: "frame", frame: { ok: f.ok, data: f.data, header: f.header, reason: f.reason, profile: f.profile, snrDb: f.snrDb, corrected: f.corrected, erasures: f.erasures } }),
-    onDetect: d => postMessage({ type: "detect", profile: d.profile, header: d.header, etaMs: d.expectedEnd ? ((d.expectedEnd - rx.end) / config.sampleRate) * 1000 : null }),
+    onFrame: f => postMessage({ type: "frame", frame: { ok: f.ok, data: f.data, header: f.header, reason: f.reason, profile: f.profile, snrDb: f.snrDb, corrected: f.corrected, copies: f.copies, score: f.score } }),
+    onDetect: d => postMessage({ type: "detect", profile: d.profile, score: d.score, header: d.header, etaMs: d.expectedEnd ? ((d.expectedEnd - rx.end) / config.sampleRate) * 1000 : null }),
   });
 }
 

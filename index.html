@@ -6,7 +6,9 @@
   <title>AirGap — send text through sound</title>
   <meta name="description" content="Send a message from your phone to your laptop using only sound: no Wi-Fi, no Bluetooth, no pairing." />
   <meta name="theme-color" content="#0b0f14" />
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E〰️%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <link rel="manifest" href="manifest.webmanifest" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -16,10 +18,23 @@
       <h1>AirGap</h1>
     </div>
     <p class="tagline">Send text from one device to another using only sound. No Wi-Fi, no Bluetooth, no pairing. <span class="ver" id="version-top"></span></p>
+    <div class="share-row">
+      <button id="btn-share" class="small" aria-haspopup="dialog">Open on your phone</button>
+      <button id="btn-install" class="small" hidden>Install app</button>
+      <span id="ios-install" class="hint" hidden>To install: tap Share, then Add to Home Screen.</span>
+    </div>
+    <dialog id="share-dialog" aria-labelledby="share-title">
+      <h2 id="share-title">Open AirGap on another device</h2>
+      <p class="hint">Point the other device's camera at this code. After the first visit it works offline.</p>
+      <div id="share-qr" role="img" aria-label="QR code for this page's address"></div>
+      <a id="share-link"></a>
+      <div class="row"><button id="btn-share-copy">Copy link</button><button id="btn-share-close" class="primary">Done</button><span id="share-copied" class="hint" role="status"></span></div>
+    </dialog>
     <nav class="tabs" role="tablist">
       <button role="tab" id="tab-send" aria-selected="true" aria-controls="send">Send</button>
       <button role="tab" id="tab-receive" aria-selected="false" aria-controls="receive">Receive</button>
       <button role="tab" id="tab-forum" aria-selected="false" aria-controls="forum">Forum</button>
+      <button role="tab" id="tab-demo" aria-selected="false" aria-controls="demo">Demo</button>
     </nav>
   </header>
 
@@ -55,7 +70,7 @@
       <details class="options">
         <summary>Options</summary>
         <label class="label" for="pass-send">Passphrase (optional, encrypts the message)</label>
-        <input type="text" id="pass-send" autocomplete="off" placeholder="leave empty to send in the clear" />
+        <input type="text" id="pass-send" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="leave empty to send in the clear" />
         <div id="pass-send-meter" class="hint meter"></div>
         <div class="row pairing">
           <button id="btn-pair">🔑 Pair with a nearby device</button>
@@ -81,7 +96,7 @@
         <p class="hint">Sends 20 short test messages so the receiving device can measure how reliable the link is at this distance. Open the Receive tab on the other device first.</p>
         <div class="row"><button id="btn-range">Run range test</button></div>
       </details>
-      <p class="hint">On iPhone, turn <strong>silent mode off</strong> (web audio is muted in silent mode) and turn the volume up.</p>
+      <p class="hint">Not getting through? Turn this device's volume up and move the two closer together. No second device? <a href="#demo">Try the demo</a>.</p>
     </section>
 
     <!-- RECEIVE -->
@@ -94,7 +109,7 @@
         <label class="check"><input type="checkbox" id="receipts" checked /> Send receipts (lets the sender re-send lost chunks)</label>
       </div>
       <label class="label" for="pass-recv">Passphrase for encrypted messages</label>
-      <input type="text" id="pass-recv" autocomplete="off" placeholder="only needed for 🔒 messages" />
+      <input type="text" id="pass-recv" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="only needed for 🔒 messages" />
       <p id="pair-status-rx" class="hint"></p>
       <div class="scope">
         <canvas id="spectrogram" aria-label="Live spectrogram of the microphone input"></canvas>
@@ -107,11 +122,11 @@
         <div class="row"><label for="range-label" class="hint">Label</label><input type="text" id="range-label" placeholder="e.g. 2 m, bedroom" /></div>
         <dl id="range-stats" class="stats"></dl>
         <div class="row"><button id="btn-range-copy">Copy results</button><span id="range-copied" class="hint"></span></div>
-        <table id="range-history" class="history" hidden><thead><tr><th>Label</th><th>Mode</th><th>Received</th><th>Mean SNR</th><th>Repaired / msg</th></tr></thead><tbody></tbody></table>
+        <table id="range-history" class="history" hidden><thead><tr><th>Label</th><th>Mode</th><th>Received</th><th>Mean SNR</th><th>Bits repaired / msg</th></tr></thead><tbody></tbody></table>
       </div>
 
       <h2 class="label">Received</h2>
-      <ol id="inbox" class="inbox" aria-live="polite"><li class="empty">Nothing yet. Open this page on another device, choose Send, and hold it near this one.</li></ol>
+      <ol id="inbox" class="inbox" aria-live="polite"><li class="empty">Nothing yet. Open this page on another device, choose Send, and hold it near this one. Only have one device? <a href="#demo">Try the demo</a>.</li></ol>
     </section>
     <!-- FORUM -->
     <section id="forum" role="tabpanel" aria-labelledby="tab-forum" hidden>
@@ -130,7 +145,7 @@
           <option value="robust">Robust: echoey rooms, distance</option>
         </select>
         <label class="label" for="forum-pass">Group passphrase (optional)</label>
-        <input type="text" id="forum-pass" autocomplete="off" placeholder="only people who know it can read your posts" />
+        <input type="text" id="forum-pass" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="only people who know it can read your posts" />
         <div id="forum-pass-meter" class="hint meter"></div>
       </details>
       <ol id="feed" class="feed" aria-live="polite"><li class="empty">No posts yet. Say hello 👋</li></ol>
@@ -139,15 +154,56 @@
         <button id="btn-post" class="primary">Post</button>
       </div>
     </section>
+    <!-- DEMO -->
+    <section id="demo" role="tabpanel" aria-labelledby="tab-demo" hidden>
+      <p class="demo-intro">Try it with just this device. Your message is turned into sound, played in a <strong>simulated</strong> noisy room, and decoded by the same code that listens to a real microphone.</p>
+      <label class="label" for="demo-text">Message</label>
+      <input type="text" id="demo-text" maxlength="160" value="Meet me at the library at 6 tonight" />
+      <div class="demo-pickers">
+        <div><label class="label" for="demo-mode">Mode</label>
+          <select id="demo-mode">
+            <option value="robust">Robust</option>
+            <option value="quiet">Quiet</option>
+            <option value="party">Party</option>
+            <option value="fast" selected>Fast</option>
+            <option value="turbo">Turbo</option>
+            <option value="ultra">Ultra</option>
+          </select></div>
+        <div><label class="label" for="demo-echo">Room</label>
+          <select id="demo-echo">
+            <option value="none">No echo</option>
+            <option value="room" selected>Living room</option>
+            <option value="hall">Echoey hall</option>
+          </select></div>
+      </div>
+      <label class="label" for="demo-noise">Noise</label>
+      <input type="range" id="demo-noise" min="-20" max="34" step="1" value="6" aria-describedby="demo-noise-text" />
+      <div class="ticks" aria-hidden="true"><span>quiet</span><span>very noisy</span></div>
+      <p id="demo-noise-text" class="hint"></p>
+      <label class="check"><input type="checkbox" id="demo-resend" checked /> If a copy can't be read, send it again and combine the copies (up to 4)</label>
+      <div class="row">
+        <button id="demo-run" class="primary">Send through the room ▶</button>
+        <button id="demo-play" hidden>Hear what arrived 🔊</button>
+      </div>
+      <div id="demo-out" hidden>
+        <ol id="demo-steps" class="demo-steps"></ol>
+        <div id="demo-result" class="demo-result" role="status" aria-live="polite"></div>
+        <figure class="demo-figure">
+          <canvas id="demo-spec" aria-label="Spectrogram of the sound that arrived: time runs left to right, pitch runs bottom to top"></canvas>
+          <figcaption class="scope-legend"><span id="demo-spec-time"></span><span id="demo-spec-freq"></span></figcaption>
+        </figure>
+      </div>
+    </section>
   </main>
 
   <details class="how">
     <summary>How does it work?</summary>
     <ol>
       <li><strong>Sync chirp.</strong> Every message starts with a rising sweep. The receiver slides a copy of it along the microphone signal and looks for a match (correlation). That finds the message start to within a fraction of a millisecond, even in noise.</li>
-      <li><strong>Tones carry the data.</strong> In Fast, Robust and Quiet modes, each symbol plays one of 16 pitches in each of several bands (4 bits per band), and alternate symbols hop between two pitch sets so echoes don't confuse the next symbol. Turbo instead plays 32 tones at once and encodes 2 bits per tone in how its <em>phase</em> shifts between symbols.</li>
-      <li><strong>Squeeze, lock, protect.</strong> Text is Huffman-compressed, optionally encrypted with your passphrase (AES-GCM), split into chunks, and protected with Reed–Solomon error correction (the same maths as QR codes). A checksum guarantees you never see a wrong message.</li>
-      <li><strong>Receipts.</strong> With delivery confirmation on, the receiver chirps back which chunks arrived and the sender re-sends only the missing ones.</li>
+      <li><strong>Tones carry the data.</strong> In Fast, Party, Robust and Quiet modes, each symbol plays one of 16 pitches in each of several bands (4 bits per band), and alternate symbols hop between two pitch sets so echoes don't confuse the next symbol. Turbo and Ultra instead play 32 or 128 tones at once, with 2 bits per tone in how its <em>phase</em> shifts between symbols.</li>
+      <li><strong>Squeeze, lock, protect.</strong> Text is Huffman-compressed, optionally encrypted with your passphrase (AES-GCM), split into chunks, and protected with an LDPC error-correcting code (the kind used in Wi-Fi and 5G). A checksum means a damaged message is reported as lost, not shown wrong.</li>
+      <li><strong>Weigh the evidence.</strong> The receiver doesn't just pick the loudest tone. It works out how likely every possibility is, and the error correction uses those odds: a clear tone counts for more than a doubtful one.</li>
+      <li><strong>Receipts.</strong> With delivery confirmation on, the receiver chirps back which chunks arrived and the sender re-sends only the missing ones. A copy that couldn't be read isn't thrown away: it's combined with the next one, so two unreadable copies can add up to a readable message.</li>
     </ol>
     <p><a href="https://github.com/cj-mk/airgap">Source code, maths and benchmarks on GitHub</a> · built with Claude Code · <span id="version"></span></p>
   </details>
@@ -164,5 +220,6 @@
   </div>
 
   <script type="module" src="src/app.js"></script>
+  <script type="module" src="src/share.js"></script>
 </body>
 </html>

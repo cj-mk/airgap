@@ -1,0 +1,5 @@
+{
+  "about": "AirGap 2.9 through the same simulated channel, with the same messages and noise (40 trials per point). Lowest SNR in dB where 90% of 40-character messages arrive.",
+  "threshold": { "fast": -7.21, "robust": -14.09, "party": -7.11, "quiet": -14.0, "turbo": 1.33, "ultra": 6.71 },
+  "echo": { "fast": [[0, 0.95], [-2, 0.7], [-4, 0.2], [-6, 0], [-8, 0], [-10, 0]], "robust": [[-2, 1], [-4, 0.9], [-6, 0.9], [-8, 0.9], [-10, 0.725], [-12, 0.425]] }
+}
